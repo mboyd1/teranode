@@ -1,14 +1,19 @@
 package netsync
 
 import (
+	"context"
 	"encoding/binary"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,4 +50,308 @@ func TestOrphanTxs_DefaultSettingsAppliesCap(t *testing.T) {
 		"default MaxOrphanTxs must be > 0 to enforce a cap on the orphan pool")
 	require.LessOrEqual(t, tSettings.Legacy.MaxOrphanTxs, 1000,
 		"default MaxOrphanTxs should be a sensible bound (Bitcoin Core uses 100)")
+}
+
+// newOrphanEvictionManager returns a sync manager whose orphan pool holds one
+// entry and is wired the way New wires it, with validate as its validator. No
+// worker runs until the test starts one.
+func newOrphanEvictionManager(t *testing.T, validate func(context.Context, *bt.Tx) (*meta.Data, error)) *SyncManager {
+	t.Helper()
+	initPrometheusMetrics()
+
+	sm, _ := newUnlockSyncManager(t, &validator.MockValidator{ValidateFunc: validate})
+	sm.ctx = t.Context()
+	sm.evictedOrphans = make(chan evictedOrphan, 1)
+	sm.orphanRetryTimeout = time.Minute
+
+	sm.orphanTxs.Stop()
+	sm.orphanTxs = expiringmap.New[chainhash.Hash, *orphanTxAndParents](time.Hour).WithMaxSize(1)
+	sm.orphanTxs.WithEvictionFunction(sm.evictOrphan)
+	t.Cleanup(sm.orphanTxs.Stop)
+
+	return sm
+}
+
+func setOrphan(sm *SyncManager, id uint32) chainhash.Hash {
+	var hash chainhash.Hash
+	binary.LittleEndian.PutUint32(hash[:], id)
+
+	sm.orphanTxs.Set(hash, &orphanTxAndParents{tx: &bt.Tx{}, addedAt: time.Now()})
+
+	return hash
+}
+
+// A validator that is slow to answer must not hold the pool's lock: handleTxMsg
+// takes that lock for every transaction, so doing so queues them all behind it.
+func TestOrphanEviction_SlowValidateDoesNotHoldPoolLock(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+		entered <- struct{}{}
+		<-release
+
+		return &meta.Data{}, nil
+	})
+	defer close(release)
+
+	sm.startOrphanEvictionWorker(t.Context())
+
+	setOrphan(sm, 1)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		setOrphan(sm, 2) // evicts 1
+
+		<-entered // the validator is now parked on the evicted orphan
+
+		setOrphan(sm, 3)
+		sm.orphanTxs.Delete(chainhash.Hash{})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the orphan pool stayed locked while an evicted orphan was being validated")
+	}
+
+	require.Equal(t, 1, sm.orphanTxs.Len())
+}
+
+func TestOrphanEviction_WorkerValidatesEvictedOrphan(t *testing.T) {
+	validated := make(chan struct{}, 1)
+
+	sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+		validated <- struct{}{}
+		return &meta.Data{}, nil
+	})
+
+	sm.startOrphanEvictionWorker(t.Context())
+
+	setOrphan(sm, 1)
+	setOrphan(sm, 2)
+
+	select {
+	case <-validated:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the evicted orphan never got its last validation attempt")
+	}
+}
+
+// With the retry queue full an evicted orphan is dropped, not waited for.
+func TestOrphanEviction_FullQueueDropsInsteadOfBlocking(t *testing.T) {
+	var validations atomic.Int32
+
+	sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+		validations.Add(1)
+		return &meta.Data{}, nil
+	})
+
+	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		// No worker runs: the second eviction finds the queue already full.
+		for id := uint32(0); id < 4; id++ {
+			setOrphan(sm, id)
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("eviction blocked on a full retry queue")
+	}
+
+	require.Len(t, sm.evictedOrphans, 1)
+	require.Equal(t, 1, sm.orphanTxs.Len())
+	require.Zero(t, validations.Load())
+
+	// Four inserts make three evictions: one queued, two dropped.
+	require.InDelta(t, 2, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+}
+
+// The TTL path runs the eviction function under the same lock as the cap path.
+func TestOrphanEviction_ExpiredOrphanIsRetried(t *testing.T) {
+	validated := make(chan struct{}, 1)
+
+	sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+		validated <- struct{}{}
+		return &meta.Data{}, nil
+	})
+
+	sm.orphanTxs.Stop()
+	sm.orphanTxs = expiringmap.New[chainhash.Hash, *orphanTxAndParents](10 * time.Millisecond)
+	sm.orphanTxs.WithEvictionFunction(sm.evictOrphan)
+	t.Cleanup(sm.orphanTxs.Stop)
+
+	sm.startOrphanEvictionWorker(t.Context())
+
+	setOrphan(sm, 1)
+
+	select {
+	case <-validated:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the expired orphan never got its last validation attempt")
+	}
+
+	require.Zero(t, sm.orphanTxs.Len())
+}
+
+// ctxValidator hands Validate's context to its function, which MockValidator does
+// not, so a test can see a deadline or a cancellation arrive.
+type ctxValidator struct {
+	*validator.MockValidator
+	validate func(context.Context) error
+}
+
+func (v *ctxValidator) Validate(ctx context.Context, _ *bt.Tx, _ uint32, _ ...validator.Option) (*meta.Data, error) {
+	return &meta.Data{}, v.validate(ctx)
+}
+
+// A validator that never answers must cost one orphan its retry, not the worker.
+func TestOrphanEviction_HungValidateTimesOutAndWorkerMovesOn(t *testing.T) {
+	var calls atomic.Int32
+
+	next := make(chan struct{})
+
+	sm := newOrphanEvictionManager(t, nil)
+	sm.orphanRetryTimeout = 10 * time.Millisecond
+	sm.evictedOrphans = make(chan evictedOrphan, 2)
+	sm.validationClient = &ctxValidator{validate: func(ctx context.Context) error {
+		if calls.Add(1) == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		close(next)
+
+		return nil
+	}}
+
+	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
+	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
+
+	sm.startOrphanEvictionWorker(t.Context())
+
+	select {
+	case <-next:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the worker never reached the next orphan after a hung validation")
+	}
+}
+
+// Stopping cancels the retry in progress, attempts nothing further, accounts for
+// what was still queued, and returns only once the worker has exited.
+func TestOrphanEviction_StopCancelsRetryAndAbandonsQueued(t *testing.T) {
+	var calls atomic.Int32
+
+	started := make(chan struct{})
+
+	sm := newOrphanEvictionManager(t, nil)
+	sm.evictedOrphans = make(chan evictedOrphan, 3)
+	sm.validationClient = &ctxValidator{validate: func(ctx context.Context) error {
+		calls.Add(1)
+		close(started)
+		<-ctx.Done()
+
+		return ctx.Err()
+	}}
+
+	for id := byte(1); id <= 3; id++ {
+		require.True(t, sm.evictOrphan(chainhash.Hash{id}, &orphanTxAndParents{tx: &bt.Tx{}}))
+	}
+
+	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+
+	sm.startOrphanEvictionWorker(t.Context())
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first retry never started")
+	}
+
+	stopped := make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+		sm.stopOrphanEvictionWorker()
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stopping did not cancel the retry in progress")
+	}
+
+	require.Equal(t, int32(1), calls.Load(), "no retry may start after stopping")
+	require.Empty(t, sm.evictedOrphans)
+
+	// The cancelled retry plus the two still queued.
+	require.InDelta(t, 3, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+}
+
+// The validator client documents an 8 minute floor for a validation's downstream
+// wait. A retry deadline inside it would let the next retry overtake a parent
+// whose batched validation is still running.
+func TestOrphanEviction_RetryDeadlineOutlastsValidation(t *testing.T) {
+	require.GreaterOrEqual(t, orphanEvictionRetryTimeout, 8*time.Minute)
+}
+
+func TestOrphanEviction_StopIsSafeWhenTheWorkerNeverStarted(t *testing.T) {
+	sm := &SyncManager{}
+
+	sm.stopOrphanEvictionWorker()
+}
+
+// A child's retry must not start until its parent's has finished: the child
+// spends the parent, so overtaking it would abandon a valid transaction.
+func TestOrphanEviction_WorkerRetriesInEvictionOrderOneAtATime(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+
+	sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+		started <- struct{}{}
+		<-release
+
+		return &meta.Data{}, nil
+	})
+	sm.evictedOrphans = make(chan evictedOrphan, 2)
+
+	parent := &orphanTxAndParents{tx: &bt.Tx{}}
+	child := &orphanTxAndParents{tx: &bt.Tx{}}
+
+	require.True(t, sm.evictOrphan(chainhash.Hash{1}, parent))
+	require.True(t, sm.evictOrphan(chainhash.Hash{2}, child))
+
+	sm.startOrphanEvictionWorker(t.Context())
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the parent's retry never started")
+	}
+
+	select {
+	case <-started:
+		t.Fatal("the child's retry started while the parent's was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	require.Len(t, sm.evictedOrphans, 1, "the child must still be waiting its turn")
+
+	close(release)
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the child's retry never started")
+	}
 }

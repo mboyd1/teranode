@@ -94,6 +94,10 @@ func (m *ExpiringMap[K, V]) WithEvictionChannel(ch chan []V) *ExpiringMap[K, V] 
 	return m
 }
 
+// WithEvictionFunction sets a function called for each entry about to be evicted.
+// Returning false keeps the entry. It runs under the map's write lock, on both
+// the TTL and the cap paths, so every other map operation waits for it: it must
+// not block or do I/O, and must not call back into the map.
 func (m *ExpiringMap[K, V]) WithEvictionFunction(f func(K, V) bool) *ExpiringMap[K, V] {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -120,6 +120,20 @@ const (
 	// dropped.
 	relayTxQueueFactor = 4
 
+	// orphanEvictionQueueSize bounds the evicted orphans waiting for a worker.
+	// One that does not fit is abandoned without its last attempt: at that
+	// rate the attempt is a luxury, and waiting for room would hold the pool's
+	// write lock.
+	orphanEvictionQueueSize = 256
+
+	// orphanEvictionRetryTimeout bounds one last validation attempt, so a
+	// validator that stops answering cannot park the worker for good. It matches
+	// the validator client's batchHandoffTimeout, which covers the longest a
+	// validation can legitimately take. Giving up sooner abandons a batched
+	// validation rather than cancelling it, and the next retry would overtake
+	// it: a child would then fail on a parent that is still being accepted.
+	orphanEvictionRetryTimeout = 10 * time.Minute
+
 	// recentlyFailedBlocksMaxTracked bounds recentlyFailedBlocks. Legacy sync
 	// only has a handful of failing block hashes in flight, but capping the map
 	// guarantees a pathological stream of distinct failing hashes can never grow
@@ -215,6 +229,13 @@ type txMsg struct {
 	reply chan struct{}
 	// size is the serialized size QueueTx charged to relayTxBytes.
 	size int64
+}
+
+// evictedOrphan is an orphan that has left the pool and is waiting for its last
+// validation attempt.
+type evictedOrphan struct {
+	txHash chainhash.Hash
+	orphan *orphanTxAndParents
 }
 
 // isCurrentMsg is a message type to be sent across the message channel for
@@ -708,6 +729,18 @@ type SyncManager struct {
 	msgChan      chan interface{}
 	handlerDone  chan struct{}
 	quit         chan struct{}
+
+	// evictedOrphans carries orphans from the pool's eviction function, which
+	// runs under the pool's write lock, to orphanEvictionWorker.
+	evictedOrphans chan evictedOrphan
+
+	// orphanRetryTimeout bounds one last validation attempt.
+	orphanRetryTimeout time.Duration
+
+	// stopOrphanRetries cancels orphanEvictionWorker, which closes
+	// orphanRetriesDone on exit. Both are nil until it has been started.
+	stopOrphanRetries context.CancelFunc
+	orphanRetriesDone chan struct{}
 
 	// handlerLoops counts the ticker loops blockHandler starts beside itself (the park sweep
 	// and the frontier race). blockHandler waits for them before it closes handlerDone, so
@@ -2201,55 +2234,6 @@ func (sm *SyncManager) processOrphanTransactions(ctx context.Context, txHash *ch
 		// process any orphan transactions that were waiting for this transaction to be accepted
 		sm.processOrphanTransactions(ctx, orphanTx.tx.TxIDChainHash(), acceptedTxs)
 	}
-}
-
-// evictOrphan is the orphan pool's eviction function. It gives the evicted
-// orphan one last validation, then lets it go whatever the result.
-func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphanTx *orphanTxAndParents) bool {
-	// An orphan parked while RUNNING can be evicted after the node falls back
-	// into a sync, and this last attempt would then store it (issue 2003). It
-	// is dropped instead, counted by the gate rather than as abandoned.
-	if sm.orphanEvictionGate.Refuses(sm.ctx, &txHash) {
-		return true
-	}
-
-	// try to process one last time
-	// passing in block height 0, which will default to utxo store block height in validator
-	if _, err := sm.validationClient.Validate(sm.ctx, orphanTx.tx, 0); err != nil {
-		// ErrTxUnlockFailed means the orphan was ACCEPTED - spent, created and delivered to
-		// block assembly - and only an unlock is outstanding, so it is not a validation
-		// failure. Every other Validate call site branches on this code; leaving it out here
-		// costs a misleading "failed to validate" line for a transaction the node took.
-		if errors.Is(err, errors.ErrTxUnlockFailed) {
-			sm.logger.Debugf("evicted orphan transaction %v, it was accepted with its unlock pending", txHash)
-		} else {
-			// The tx is now dropped for good: it never validated and nothing will
-			// retry it. This is the event that hid the #1214 ghost-spender incident
-			// for ~40 hours, so every abandonment is counted — the metric is the
-			// dashboard signal.
-			//
-			// Only ErrTxMissingParent is demoted to Debugf: the orphan outlived its
-			// wait for a parent that never arrived, which is the normal outcome for a
-			// chunk of orphans during initial sync and carries no operator signal.
-			// ErrTxLocked stays at WARN even though the parking path treats it as an
-			// orphan class alongside ErrTxMissingParent — it means the parent's record
-			// is still two-phase-commit locked pending block-assembly ack, a window
-			// measured in milliseconds, so a lock that outlived the whole orphan TTL
-			// is anomalous rather than routine. Everything else (policy rejection,
-			// storage failure) stays at WARN for the obvious reason.
-			prometheusLegacyNetsyncOrphansAbandoned.Inc()
-
-			if errors.Is(err, errors.ErrTxMissingParent) {
-				sm.logger.Debugf("orphan transaction %v abandoned after eviction, never validated: %v", txHash, err)
-			} else {
-				sm.logger.Warnf("orphan transaction %v abandoned after eviction, never validated: %v", txHash, err)
-			}
-		}
-	} else {
-		sm.logger.Debugf("evicted orphan transaction %v", txHash)
-	}
-
-	return true
 }
 
 // isCurrent returns whether the sync manager believes it is synced with the chain.
@@ -4093,6 +4077,139 @@ func (sm *SyncManager) NewPeer(peer *peerpkg.Peer, done chan struct{}) {
 	sm.msgChan <- &newPeerMsg{peer: peer, reply: done}
 }
 
+// evictOrphan is the orphan pool's eviction function. The pool calls it holding
+// its write lock, and handleTxMsg goes through that lock for every transaction,
+// so a validation here would serialize all transaction handling behind it. It
+// must not block, which rules out logging too, and it never vetoes: the orphan
+// leaves the pool either way.
+func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndParents) bool {
+	select {
+	case sm.evictedOrphans <- evictedOrphan{txHash: txHash, orphan: orphan}:
+	default:
+		prometheusLegacyNetsyncOrphansAbandoned.Inc()
+	}
+
+	return true
+}
+
+// startOrphanEvictionWorker starts the one worker that retries evicted orphans.
+// Stop it with stopOrphanEvictionWorker.
+func (sm *SyncManager) startOrphanEvictionWorker(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+
+	sm.stopOrphanRetries = cancel
+	sm.orphanRetriesDone = make(chan struct{})
+
+	go func() {
+		defer close(sm.orphanRetriesDone)
+		sm.orphanEvictionWorker(ctx)
+	}()
+}
+
+// stopOrphanEvictionWorker cancels any retry in progress and waits for the worker
+// to exit, so no validation outlives the manager.
+func (sm *SyncManager) stopOrphanEvictionWorker() {
+	if sm.stopOrphanRetries == nil {
+		return
+	}
+
+	sm.stopOrphanRetries()
+	<-sm.orphanRetriesDone
+}
+
+// orphanEvictionWorker gives evicted orphans their last validation attempt, one
+// at a time and in eviction order. An orphan's parent is often in the pool too,
+// and evicted first: a parallel retry of the child could overtake the parent's
+// and fail for good on a parent that was about to be accepted.
+func (sm *SyncManager) orphanEvictionWorker(ctx context.Context) {
+	defer sm.abandonQueuedOrphans()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case evicted := <-sm.evictedOrphans:
+			// select picks at random when both are ready.
+			if ctx.Err() != nil {
+				prometheusLegacyNetsyncOrphansAbandoned.Inc()
+				return
+			}
+
+			sm.retryEvictedOrphan(ctx, evicted.txHash, evicted.orphan)
+		}
+	}
+}
+
+// abandonQueuedOrphans accounts for the orphans still queued when the worker
+// exits. They have left the pool, so nothing else will retry them.
+func (sm *SyncManager) abandonQueuedOrphans() {
+	for {
+		select {
+		case <-sm.evictedOrphans:
+			prometheusLegacyNetsyncOrphansAbandoned.Inc()
+		default:
+			return
+		}
+	}
+}
+
+// retryEvictedOrphan makes the last validation attempt for an orphan the pool
+// has evicted, and accounts for it if it never validated.
+func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.Hash, orphan *orphanTxAndParents) {
+	timeout := sm.orphanRetryTimeout
+	if timeout <= 0 {
+		timeout = orphanEvictionRetryTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// An orphan parked while RUNNING can be evicted after the node falls back
+	// into a sync, and this last attempt would then store it (issue 2003). It
+	// is dropped instead, counted by the gate rather than as abandoned. The gate
+	// reads the FSM state over gRPC, which is why it runs here and not in
+	// evictOrphan under the pool's lock.
+	if sm.orphanEvictionGate.Refuses(ctx, &txHash) {
+		return
+	}
+
+	// try to process one last time
+	// passing in block height 0, which will default to utxo store block height in validator
+	if _, err := sm.validationClient.Validate(ctx, orphan.tx, 0); err != nil {
+		// ErrTxUnlockFailed means the orphan was ACCEPTED - spent, created and delivered to
+		// block assembly - and only an unlock is outstanding, so it is not a validation
+		// failure. Every other Validate call site branches on this code; leaving it out here
+		// costs a misleading "failed to validate" line for a transaction the node took.
+		if errors.Is(err, errors.ErrTxUnlockFailed) {
+			sm.logger.Debugf("evicted orphan transaction %v, it was accepted with its unlock pending", txHash)
+		} else {
+			// The tx is now dropped for good: it never validated and nothing will
+			// retry it. This is the event that hid the #1214 ghost-spender incident
+			// for ~40 hours, so every abandonment is counted — the metric is the
+			// dashboard signal.
+			//
+			// Only ErrTxMissingParent is demoted to Debugf: the orphan outlived its
+			// wait for a parent that never arrived, which is the normal outcome for a
+			// chunk of orphans during initial sync and carries no operator signal.
+			// ErrTxLocked stays at WARN even though the parking path treats it as an
+			// orphan class alongside ErrTxMissingParent — it means the parent's record
+			// is still two-phase-commit locked pending block-assembly ack, a window
+			// measured in milliseconds, so a lock that outlived the whole orphan TTL
+			// is anomalous rather than routine. Everything else (policy rejection,
+			// storage failure) stays at WARN for the obvious reason.
+			prometheusLegacyNetsyncOrphansAbandoned.Inc()
+
+			if errors.Is(err, errors.ErrTxMissingParent) {
+				sm.logger.Debugf("orphan transaction %v abandoned after eviction, never validated: %v", txHash, err)
+			} else {
+				sm.logger.Warnf("orphan transaction %v abandoned after eviction, never validated: %v", txHash, err)
+			}
+		}
+	} else {
+		sm.logger.Debugf("evicted orphan transaction %v", txHash)
+	}
+}
+
 // QueueTx adds the passed transaction message and peer to the relayed
 // transaction queue, or drops it when the queue is full or over its byte
 // budget. A transaction from a peer whose registration has not been handled
@@ -4790,6 +4907,8 @@ func (sm *SyncManager) Stop() error {
 	// write first: the blob store call carries its own deadline, so this waits
 	// for at most legacy_parkStoreTimeout.
 
+	sm.stopOrphanEvictionWorker()
+
 	sm.orphanTxs.Stop()
 	sm.requestedTxns.Stop()
 
@@ -5123,9 +5242,14 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	sm.announceParents = txmap.NewSyncedMap[chainhash.Hash, []chainhash.Hash](2 * maxRequestedTxns)
 	sm.txAnnounceBatcher = sm.newTxAnnounceBatcher(maxRequestedTxns, 1*time.Second)
 
-	// set an eviction function for orphan transactions
-	// this will be called when an orphan transaction is evicted from the map
+	// Eviction functions run under the pool's write lock, so this one only hands
+	// the orphan to the worker. There is exactly one worker: see
+	// orphanEvictionWorker.
+	sm.evictedOrphans = make(chan evictedOrphan, orphanEvictionQueueSize)
+	sm.orphanRetryTimeout = orphanEvictionRetryTimeout
 	sm.orphanTxs.WithEvictionFunction(sm.evictOrphan)
+
+	sm.startOrphanEvictionWorker(ctx)
 
 	// add the number of orphan transactions to the prometheus metric
 	go func() {
