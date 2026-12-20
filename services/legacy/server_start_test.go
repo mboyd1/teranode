@@ -154,7 +154,7 @@ func TestServerUnbanPeer_LiftsAnIPOrSubnetBeforeItReturns(t *testing.T) {
 
 // Stop must not return while the peer loop is still stopping the sync manager:
 // the daemon closes the stores its workers use once Stop returns. The service
-// manager's stop context still bounds the wait.
+// manager's stop context still bounds the wait, and running out is an error.
 func TestStop_WaitsForThePeerLoopWithinTheStopContext(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -198,9 +198,11 @@ func TestStop_WaitsForThePeerLoopWithinTheStopContext(t *testing.T) {
 
 			stopped := make(chan struct{})
 
+			var stopErr error
+
 			go func() {
 				defer close(stopped)
-				require.NoError(t, s.Stop(stopCtx))
+				stopErr = s.Stop(stopCtx)
 			}()
 
 			select {
@@ -219,6 +221,12 @@ func TestStop_WaitsForThePeerLoopWithinTheStopContext(t *testing.T) {
 			case <-stopped:
 			case <-time.After(10 * time.Second):
 				t.Fatal("Stop did not return")
+			}
+
+			if tt.release {
+				require.NoError(t, stopErr)
+			} else {
+				require.Error(t, stopErr, "a stop that gave up waiting must say so")
 			}
 		})
 	}

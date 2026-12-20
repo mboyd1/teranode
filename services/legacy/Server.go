@@ -884,7 +884,13 @@ func (s *Server) Stop(ctx context.Context) error {
 		select {
 		case <-s.server.done:
 		case <-ctx.Done():
-			s.logger.Warnf("[Legacy Server] stop timed out waiting for the peer loop and sync manager to finish: %v", ctx.Err())
+			// Reported, not swallowed: the daemon goes on to close stores the
+			// sync manager may still be using once the service timeout ends.
+			if err != nil {
+				return err
+			}
+
+			return errors.NewServiceError("[Legacy Server] stop timed out waiting for the peer loop and sync manager to finish", ctx.Err())
 		}
 	}
 

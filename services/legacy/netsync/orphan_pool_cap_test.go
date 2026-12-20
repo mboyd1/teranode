@@ -65,7 +65,7 @@ func newOrphanEvictionManager(t *testing.T, validate func(context.Context, *bt.T
 	sm.ctx = t.Context()
 	sm.evictedOrphans = make(chan evictedOrphan, 1)
 	sm.orphanRetryTimeout = time.Minute
-	sm.relayTxBytesBudget = 1 << 30
+	sm.orphanRetryBytesBudget = 1 << 30
 
 	sm.orphanTxs.Stop()
 	sm.orphanTxs = expiringmap.New[chainhash.Hash, *orphanTxAndParents](time.Hour).WithMaxSize(1)
@@ -296,7 +296,7 @@ func TestOrphanEviction_StopCancelsRetryAndAbandonsQueued(t *testing.T) {
 
 	require.Equal(t, int32(1), calls.Load(), "no retry may start after stopping")
 	require.Empty(t, sm.evictedOrphans)
-	require.Zero(t, sm.relayTxBytes.Load(), "every queued orphan's bytes are given back")
+	require.Zero(t, sm.orphanRetryBytes.Load(), "every queued orphan's bytes are given back")
 
 	// The cancelled retry plus the two still queued.
 	require.InDelta(t, 3, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
@@ -415,7 +415,7 @@ func TestOrphanEviction_StopWaitsForARetryThatIgnoresCancellation(t *testing.T) 
 		t.Fatal("Stop did not return once the retry finished")
 	}
 
-	require.Zero(t, sm.relayTxBytes.Load())
+	require.Zero(t, sm.orphanRetryBytes.Load())
 }
 
 // A retry whose context ended while the gate read the FSM state must not reach
@@ -451,7 +451,7 @@ func TestOrphanEviction_QueuedOrphansAreChargedToTheRelayBudget(t *testing.T) {
 
 	size := int64((&bt.Tx{}).Size())
 	sm.evictedOrphans = make(chan evictedOrphan, 2)
-	sm.relayTxBytesBudget = size
+	sm.orphanRetryBytesBudget = size
 
 	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
 
@@ -459,7 +459,8 @@ func TestOrphanEviction_QueuedOrphansAreChargedToTheRelayBudget(t *testing.T) {
 	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
 
 	require.Len(t, sm.evictedOrphans, 1, "the second orphan is over budget although the queue has room")
-	require.Equal(t, size, sm.relayTxBytes.Load())
+	require.Equal(t, size, sm.orphanRetryBytes.Load())
+	require.Zero(t, sm.relayTxBytes.Load(), "retries must not use the budget live relay is admitted against")
 	require.InDelta(t, 1, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
 
 	sm.startOrphanEvictionWorker(t.Context())
@@ -471,7 +472,7 @@ func TestOrphanEviction_QueuedOrphansAreChargedToTheRelayBudget(t *testing.T) {
 		t.Fatal("the queued orphan never got its last validation attempt")
 	}
 
-	require.Eventually(t, func() bool { return sm.relayTxBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return sm.orphanRetryBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
 }
 
 // The pool's pointer can still be inside a validation that writes previous
@@ -506,7 +507,7 @@ func TestOrphanEviction_RetryValidatesItsOwnCopy(t *testing.T) {
 	}()
 
 	require.True(t, sm.evictOrphan(*orphan.TxIDChainHash(), &orphanTxAndParents{tx: orphan}))
-	require.Equal(t, int64(orphan.Size()), sm.relayTxBytes.Load())
+	require.Equal(t, int64(orphan.Size()), sm.orphanRetryBytes.Load())
 
 	sm.startOrphanEvictionWorker(t.Context())
 	t.Cleanup(sm.stopOrphanEvictionWorker)
@@ -558,8 +559,39 @@ func TestOrphanEviction_NoOrphanIsQueuedOnceTheWorkerHasStopped(t *testing.T) {
 			require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
 
 			require.Empty(t, sm.evictedOrphans)
-			require.Zero(t, sm.relayTxBytes.Load())
+			require.Zero(t, sm.orphanRetryBytes.Load())
 			require.InDelta(t, 1, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
 		})
 	}
+}
+
+// Unlike live relay, the retry budget has no exception for one transaction over
+// it: an evicted orphan larger than the whole budget is abandoned.
+func TestOrphanEviction_AnOrphanLargerThanTheRetryBudgetIsAbandoned(t *testing.T) {
+	sm := newOrphanEvictionManager(t, nil)
+	sm.orphanRetryBytesBudget = int64((&bt.Tx{}).Size()) - 1
+
+	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
+
+	require.Empty(t, sm.evictedOrphans)
+	require.Zero(t, sm.orphanRetryBytes.Load())
+}
+
+// Evictions run under the pool's write lock, so one that finds the queue full
+// is dropped before it is serialized, at no allocation.
+func TestOrphanEviction_AFullQueueDropsWithoutSerializing(t *testing.T) {
+	sm := newOrphanEvictionManager(t, nil)
+
+	large := transactions.CreateTestTransactionChainWithCount(t, 3)[1]
+	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: large}))
+	require.Len(t, sm.evictedOrphans, 1)
+
+	orphan := &orphanTxAndParents{tx: large}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		sm.evictOrphan(chainhash.Hash{2}, orphan)
+	})
+
+	require.Zero(t, allocs)
+	require.Equal(t, int64(large.Size()), sm.orphanRetryBytes.Load())
 }
