@@ -772,7 +772,9 @@ type SyncManager struct {
 
 	// orphanRetryBytes counts the serialized bytes of queued and retrying
 	// orphans, bounded by orphanRetryBytesBudget. Unlike relayTxBytes there is
-	// no exception for one transaction over budget.
+	// no exception for one transaction over a positive budget; a nonpositive
+	// one, from a nonpositive legacy_relayTxBytesBudget, admits one orphan at a
+	// time, as that setting does for live relay.
 	orphanRetryBytes       atomic.Int64
 	orphanRetryBytesBudget int64
 
@@ -4128,7 +4130,8 @@ func (sm *SyncManager) NewPeer(peer *peerpkg.Peer, done chan struct{}) {
 // leaves the pool either way.
 //
 // The queued orphan is charged to orphanRetryBytes. One that would take it over
-// orphanRetryBytesBudget, or finds the queue full, is abandoned before it is
+// orphanRetryBytesBudget (or, with a nonpositive budget, finds another orphan
+// already held), or finds the queue full, is abandoned before it is
 // serialized: every eviction runs under the pool's write lock, so this is the
 // queue's only producer and the room it sees cannot be taken.
 func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndParents) bool {
@@ -4149,7 +4152,8 @@ func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndPar
 	// writes, so they are safe against one still running on this pointer.
 	size := int64(orphan.tx.Size())
 
-	if sm.orphanRetryBytes.Add(size) > sm.orphanRetryBytesBudget {
+	if held := sm.orphanRetryBytes.Add(size); held > sm.orphanRetryBytesBudget &&
+		(sm.orphanRetryBytesBudget > 0 || held != size) {
 		sm.orphanRetryBytes.Add(-size)
 		prometheusLegacyNetsyncOrphansAbandoned.Inc()
 
@@ -4164,6 +4168,13 @@ func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndPar
 	}
 
 	return true
+}
+
+// orphanRetryBudget is the byte budget for queued and retrying orphans, a
+// fraction of the relay budget. A relay budget too small to divide, zero or
+// negative gives a nonpositive one, which evictOrphan reads as one at a time.
+func orphanRetryBudget(relayTxBytesBudget int64) int64 {
+	return relayTxBytesBudget / orphanRetryBudgetDivisor
 }
 
 // closeOrphanEvictions stops evictOrphan queueing. Once it returns, no orphan
@@ -5392,7 +5403,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// the orphan to the worker. There is exactly one worker: see
 	// orphanEvictionWorker.
 	sm.evictedOrphans = make(chan evictedOrphan, orphanEvictionQueueSize)
-	sm.orphanRetryBytesBudget = sm.relayTxBytesBudget / orphanRetryBudgetDivisor
+	sm.orphanRetryBytesBudget = orphanRetryBudget(sm.relayTxBytesBudget)
 	sm.orphanRetryTimeout = orphanEvictionRetryTimeout
 	sm.orphanRetryStopWarn = orphanEvictionStopWarnInterval
 	sm.orphanTxs.WithEvictionFunction(sm.evictOrphan)

@@ -565,16 +565,36 @@ func TestOrphanEviction_NoOrphanIsQueuedOnceTheWorkerHasStopped(t *testing.T) {
 	}
 }
 
-// Unlike live relay, the retry budget has no exception for one transaction over
-// it: an evicted orphan larger than the whole budget is abandoned.
-func TestOrphanEviction_AnOrphanLargerThanTheRetryBudgetIsAbandoned(t *testing.T) {
-	sm := newOrphanEvictionManager(t, nil)
-	sm.orphanRetryBytesBudget = int64((&bt.Tx{}).Size()) - 1
+// A positive retry budget has no exception for an orphan larger than all of it.
+// A relay budget that leaves no positive retry budget admits one at a time,
+// rather than none, so its orphans still get their last attempt.
+func TestOrphanEviction_RetryBudgetAdmission(t *testing.T) {
+	size := int64((&bt.Tx{}).Size())
 
-	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
+	tests := []struct {
+		name       string
+		budget     int64
+		wantQueued int
+	}{
+		{name: "an orphan larger than a positive budget", budget: size - 1, wantQueued: 0},
+		{name: "a zero relay budget", budget: orphanRetryBudget(0), wantQueued: 1},
+		{name: "a negative relay budget", budget: orphanRetryBudget(-1), wantQueued: 1},
+		{name: "a relay budget too small to divide", budget: orphanRetryBudget(orphanRetryBudgetDivisor - 1), wantQueued: 1},
+	}
 
-	require.Empty(t, sm.evictedOrphans)
-	require.Zero(t, sm.orphanRetryBytes.Load())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := newOrphanEvictionManager(t, nil)
+			sm.evictedOrphans = make(chan evictedOrphan, 2)
+			sm.orphanRetryBytesBudget = tt.budget
+
+			require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
+			require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
+
+			require.Len(t, sm.evictedOrphans, tt.wantQueued)
+			require.Equal(t, int64(tt.wantQueued)*size, sm.orphanRetryBytes.Load())
+		})
+	}
 }
 
 // Evictions run under the pool's write lock, so one that finds the queue full
