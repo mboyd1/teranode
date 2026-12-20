@@ -3,6 +3,7 @@ package netsync
 import (
 	"context"
 	"encoding/binary"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,11 +11,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -622,6 +625,87 @@ func TestOrphanEviction_AFullQueueDropsWithoutSerializing(t *testing.T) {
 
 	require.Zero(t, allocs)
 	require.Equal(t, int64(large.Size()), sm.orphanRetryBytes.Load())
+}
+
+// A child parked while its evicted parent waited for its retry is woken when
+// that retry accepts the parent, and both are announced: nothing else would
+// wake the child before its own eviction.
+func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
+	tracing.SetupMockTracer()
+
+	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+	parent, child := txs[0], txs[1]
+
+	var validated sync.Map
+
+	sm := newOrphanEvictionManager(t, func(_ context.Context, tx *bt.Tx) (*meta.Data, error) {
+		validated.Store(tx.TxID(), true)
+		return &meta.Data{}, nil
+	})
+
+	notifier := &recordingNotifier{MockPeerNotifier: &MockPeerNotifier{}}
+	sm.peerNotifier = notifier
+
+	require.True(t, sm.evictOrphan(*parent.TxIDChainHash(), &orphanTxAndParents{tx: parent}))
+
+	parents := txmap.NewSyncedMap[chainhash.Hash, struct{}]()
+	parents.Set(*parent.TxIDChainHash(), struct{}{})
+	sm.orphanTxs.Set(*child.TxIDChainHash(), &orphanTxAndParents{tx: child, parents: parents, addedAt: time.Now()})
+
+	sm.startOrphanEvictionWorker(t.Context())
+	t.Cleanup(sm.stopOrphanEvictionWorker)
+
+	require.Eventually(t, func() bool { return len(notifier.announced()) == 2 }, 10*time.Second, time.Millisecond)
+
+	_, childValidated := validated.Load(child.TxID())
+	require.True(t, childValidated)
+	require.ElementsMatch(t, []chainhash.Hash{*parent.TxIDChainHash(), *child.TxIDChainHash()}, notifier.announced())
+
+	_, parked := sm.orphanTxs.Get(*child.TxIDChainHash())
+	require.False(t, parked, "the accepted child leaves the pool")
+}
+
+// Stop waits for every worker that walks parked children, so once it has begun
+// no child is validated, whichever worker accepted the parent.
+func TestProcessOrphanTransactions_StartsNoValidationOnceStopping(t *testing.T) {
+	tracing.SetupMockTracer()
+
+	tests := []struct {
+		name string
+		stop func(sm *SyncManager, cancel context.CancelFunc)
+	}{
+		{name: "Stop has begun", stop: func(sm *SyncManager, _ context.CancelFunc) { atomic.StoreInt32(&sm.shutdown, 1) }},
+		{name: "the context has ended", stop: func(_ *SyncManager, cancel context.CancelFunc) { cancel() }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var validations atomic.Int32
+
+			sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+				validations.Add(1)
+				return &meta.Data{}, nil
+			})
+
+			txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+			parent, child := txs[0], txs[1]
+
+			parents := txmap.NewSyncedMap[chainhash.Hash, struct{}]()
+			parents.Set(*parent.TxIDChainHash(), struct{}{})
+			sm.orphanTxs.Set(*child.TxIDChainHash(), &orphanTxAndParents{tx: child, parents: parents, addedAt: time.Now()})
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			tt.stop(sm, cancel)
+
+			var accepted []*TxHashAndFee
+			sm.processOrphanTransactions(ctx, parent.TxIDChainHash(), &accepted)
+
+			require.Zero(t, validations.Load())
+			require.Empty(t, accepted)
+		})
+	}
 }
 
 // orphansLost counts evicted orphans gone for good: failed their final

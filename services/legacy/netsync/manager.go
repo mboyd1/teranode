@@ -2234,6 +2234,10 @@ func (sm *SyncManager) processOrphanTransactions(ctx context.Context, txHash *ch
 
 	for _, orphanTx := range orphanTxs {
 		// check if the orphan transaction has this transaction as a parent
+		if orphanTx.parents == nil {
+			continue
+		}
+
 		if _, ok := orphanTx.parents.Get(*txHash); !ok {
 			continue
 		}
@@ -2247,6 +2251,12 @@ func (sm *SyncManager) processOrphanTransactions(ctx context.Context, txHash *ch
 		if sm.orphanGate.Refuses(ctx, orphanTx.tx.TxIDChainHash()) {
 			sm.orphanTxs.Delete(*orphanTx.tx.TxIDChainHash())
 			continue
+		}
+
+		// Stop waits for the workers that reach here, so start no further
+		// validation once it has begun; the children stay parked.
+		if ctx.Err() != nil || atomic.LoadInt32(&sm.shutdown) != 0 {
+			return
 		}
 
 		// validate the orphan transaction
@@ -4348,13 +4358,15 @@ func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.
 
 	// try to process one last time
 	// passing in block height 0, which will default to utxo store block height in validator
-	if _, err := sm.validationClient.Validate(ctx, tx, 0); err != nil {
+	txMeta, err := sm.validationClient.Validate(ctx, tx, 0)
+	if err != nil {
 		// ErrTxUnlockFailed means the orphan was ACCEPTED - spent, created and delivered to
 		// block assembly - and only an unlock is outstanding, so it is not a validation
 		// failure. Every other Validate call site branches on this code; leaving it out here
 		// costs a misleading "failed to validate" line for a transaction the node took.
 		if errors.Is(err, errors.ErrTxUnlockFailed) {
 			sm.logger.Debugf("evicted orphan transaction %v, it was accepted with its unlock pending", txHash)
+			sm.acceptEvictedOrphan(ctx, txHash, txMeta)
 		} else {
 			// The tx is now dropped for good: it never validated and nothing will
 			// retry it. This is the event that hid the #1214 ghost-spender incident
@@ -4380,6 +4392,26 @@ func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.
 		}
 	} else {
 		sm.logger.Debugf("evicted orphan transaction %v", txHash)
+		sm.acceptEvictedOrphan(ctx, txHash, txMeta)
+	}
+}
+
+// acceptEvictedOrphan does for an evicted orphan its retry accepted what
+// handleTxMsg does for a relayed one: a child parked while the retry waited in
+// the queue is woken, and the accepted transactions are announced. Nothing
+// else would wake that child before its own eviction.
+func (sm *SyncManager) acceptEvictedOrphan(ctx context.Context, txHash chainhash.Hash, txMeta *meta.Data) {
+	accepted := &TxHashAndFee{TxHash: txHash}
+	if txMeta != nil {
+		accepted.Fee = txMeta.Fee
+		accepted.Size = txMeta.SizeInBytes
+	}
+
+	acceptedTxs := []*TxHashAndFee{accepted}
+	sm.processOrphanTransactions(ctx, &txHash, &acceptedTxs)
+
+	if sm.peerNotifier != nil {
+		sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
 	}
 }
 
@@ -5084,6 +5116,15 @@ func (sm *SyncManager) Stop() error {
 
 	sm.logger.Infof("Sync manager shutting down")
 	close(sm.quit)
+
+	// Stop queueing evicted orphans and cancel the retry now, so no new retry
+	// starts while the handler and relay workers finish; joined further down.
+	sm.closeOrphanEvictions()
+
+	if sm.stopOrphanRetries != nil {
+		sm.stopOrphanRetries()
+	}
+
 	<-sm.handlerDone
 
 	sm.savePeerRates()
