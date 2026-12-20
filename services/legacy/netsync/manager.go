@@ -4579,6 +4579,18 @@ func (sm *SyncManager) relayTxWorker() {
 		case <-sm.quit:
 			return
 		case msg := <-sm.relayTxQueue:
+			// select picks at random among ready cases, so a worker that
+			// finishes a validation after quit can still dequeue. Start no
+			// new validation once stopping: blockHandler waits for workers.
+			select {
+			case <-sm.quit:
+				sm.relayTxBytes.Add(-msg.size)
+				sm.dropRelayedTx(msg.tx, msg.peer, msg.reply, "sync manager stopped")
+
+				return
+			default:
+			}
+
 			sm.handleTxMsg(msg)
 			sm.relayTxBytes.Add(-msg.size)
 

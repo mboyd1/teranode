@@ -497,7 +497,8 @@ func TestRelayTxWorker_HandsBackTheBytesAfterHandlingATx(t *testing.T) {
 }
 
 // Stop must not return while a relay worker is still validating: the daemon
-// closes the stores and batchers that validation uses once it does.
+// closes the stores and batchers that validation uses once it does. Nor may a
+// worker start validating the transactions queued behind it once stopping.
 func TestRelayTxWorker_StopWaitsForAValidationInProgress(t *testing.T) {
 	tracing.SetupMockTracer()
 	initPrometheusMetrics()
@@ -505,8 +506,13 @@ func TestRelayTxWorker_StopWaitsForAValidationInProgress(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 
+	var validations atomic.Int32
+
 	sm, p := newUnlockSyncManager(t, &validator.MockValidator{ValidateFunc: func(context.Context, *bt.Tx) (*meta.Data, error) {
-		close(entered)
+		if validations.Add(1) == 1 {
+			close(entered)
+		}
+
 		<-release // deaf to cancellation, like a detached local store write
 
 		return &meta.Data{}, nil
@@ -518,7 +524,7 @@ func TestRelayTxWorker_StopWaitsForAValidationInProgress(t *testing.T) {
 	client.On("GetFSMCurrentState", mock.Anything).Return(&running, nil)
 
 	sm.blockchainClient = client
-	sm.relayTxQueue = make(chan *txMsg, 1)
+	sm.relayTxQueue = make(chan *txMsg, 3)
 	sm.relayTxBytesBudget = testRelayBudget
 	sm.relayTxWorkers = 1
 	sm.msgChan = make(chan interface{})
@@ -538,6 +544,9 @@ func TestRelayTxWorker_StopWaitsForAValidationInProgress(t *testing.T) {
 		t.Fatal("no relay worker started validating the transaction")
 	}
 
+	sm.relayTxQueue <- &txMsg{tx: bsvutil.NewTx(msg), peer: p}
+	sm.relayTxQueue <- &txMsg{tx: bsvutil.NewTx(msg), peer: p}
+
 	close(sm.quit)
 
 	select {
@@ -553,6 +562,9 @@ func TestRelayTxWorker_StopWaitsForAValidationInProgress(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("handlerDone never closed once the validation finished")
 	}
+
+	require.EqualValues(t, 1, validations.Load(), "only the transaction already in flight may reach the validator")
+	require.Empty(t, sm.relayTxQueue)
 }
 
 // TestRelayTxWorkerCount pins that the pool is at least twice the largest
