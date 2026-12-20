@@ -18,6 +18,7 @@ var (
 	prometheusLegacyNetsyncParkedBlocks              prometheus.Gauge
 	prometheusLegacyNetsyncParkedBytes               prometheus.Gauge
 	prometheusLegacyNetsyncOrphansAbandoned          prometheus.Counter
+	prometheusLegacyNetsyncOrphanRetriesDropped      *prometheus.CounterVec
 	prometheusLegacyNetsyncRelayedTxDropped          prometheus.Counter
 	prometheusLegacyNetsyncOrphanTime                prometheus.Histogram
 
@@ -155,6 +156,14 @@ func _initPrometheusMetrics() {
 		Help:      "Orphan transactions dropped for good: evicted from the orphan pool and still invalid on the final validation attempt",
 	})
 	prometheus.MustRegister(prometheusLegacyNetsyncOrphansAbandoned)
+
+	prometheusLegacyNetsyncOrphanRetriesDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "teranode",
+		Subsystem: "legacy_netsync",
+		Name:      "orphan_retries_dropped_total",
+		Help:      "Evicted orphan transactions dropped without their final validation attempt, by reason: queue_full, over_budget, or stopped (the sync manager was stopping)",
+	}, []string{"reason"})
+	prometheus.MustRegister(prometheusLegacyNetsyncOrphanRetriesDropped)
 
 	prometheusLegacyNetsyncRelayedTxDropped = prometheus.NewCounter(prometheus.CounterOpts{
 		Namespace: "teranode",

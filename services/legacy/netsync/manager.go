@@ -4139,12 +4139,12 @@ func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndPar
 	defer sm.evictionsMu.RUnlock()
 
 	if sm.evictionsClosed || sm.evictedOrphans == nil {
-		prometheusLegacyNetsyncOrphansAbandoned.Inc()
+		orphanRetryDropped(orphanRetryDropStopped)
 		return true
 	}
 
 	if len(sm.evictedOrphans) >= cap(sm.evictedOrphans) {
-		prometheusLegacyNetsyncOrphansAbandoned.Inc()
+		orphanRetryDropped(orphanRetryDropQueueFull)
 		return true
 	}
 
@@ -4155,7 +4155,7 @@ func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndPar
 	if held := sm.orphanRetryBytes.Add(size); held > sm.orphanRetryBytesBudget &&
 		(sm.orphanRetryBytesBudget > 0 || held != size) {
 		sm.orphanRetryBytes.Add(-size)
-		prometheusLegacyNetsyncOrphansAbandoned.Inc()
+		orphanRetryDropped(orphanRetryDropOverBudget)
 
 		return true
 	}
@@ -4164,7 +4164,7 @@ func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndPar
 	case sm.evictedOrphans <- evictedOrphan{txHash: txHash, raw: orphan.tx.Bytes(), size: size}:
 	default:
 		sm.orphanRetryBytes.Add(-size)
-		prometheusLegacyNetsyncOrphansAbandoned.Inc()
+		orphanRetryDropped(orphanRetryDropQueueFull)
 	}
 
 	return true
@@ -4175,6 +4175,19 @@ func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndPar
 // negative gives a nonpositive one, which evictOrphan reads as one at a time.
 func orphanRetryBudget(relayTxBytesBudget int64) int64 {
 	return relayTxBytesBudget / orphanRetryBudgetDivisor
+}
+
+// Reasons an evicted orphan is dropped without its final validation attempt,
+// the label values of orphan_retries_dropped_total. orphans_abandoned_total
+// keeps counting only orphans that failed that attempt.
+const (
+	orphanRetryDropQueueFull  = "queue_full"
+	orphanRetryDropOverBudget = "over_budget"
+	orphanRetryDropStopped    = "stopped"
+)
+
+func orphanRetryDropped(reason string) {
+	prometheusLegacyNetsyncOrphanRetriesDropped.WithLabelValues(reason).Inc()
 }
 
 // closeOrphanEvictions stops evictOrphan queueing. Once it returns, no orphan
@@ -4276,7 +4289,7 @@ func (sm *SyncManager) orphanEvictionWorker(ctx context.Context) {
 // back the bytes it was charged.
 func (sm *SyncManager) abandonEvictedOrphan(evicted evictedOrphan) {
 	sm.orphanRetryBytes.Add(-evicted.size)
-	prometheusLegacyNetsyncOrphansAbandoned.Inc()
+	orphanRetryDropped(orphanRetryDropStopped)
 }
 
 // abandonQueuedOrphans accounts for the orphans still queued when the worker
@@ -4316,7 +4329,7 @@ func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.
 	// cancellation causes too. A batched validation is queued before it waits,
 	// so check here rather than hand a cancelled retry to the validator.
 	if ctx.Err() != nil {
-		prometheusLegacyNetsyncOrphansAbandoned.Inc()
+		orphanRetryDropped(orphanRetryDropStopped)
 		return
 	}
 

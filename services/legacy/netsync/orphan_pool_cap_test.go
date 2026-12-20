@@ -153,7 +153,8 @@ func TestOrphanEviction_FullQueueDropsInsteadOfBlocking(t *testing.T) {
 		return &meta.Data{}, nil
 	})
 
-	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+	abandonedBefore := orphansLost()
+	queueFullBefore := retriesDropped(orphanRetryDropQueueFull)
 
 	done := make(chan struct{})
 
@@ -177,7 +178,8 @@ func TestOrphanEviction_FullQueueDropsInsteadOfBlocking(t *testing.T) {
 	require.Zero(t, validations.Load())
 
 	// Four inserts make three evictions: one queued, two dropped.
-	require.InDelta(t, 2, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+	require.InDelta(t, 2, orphansLost()-abandonedBefore, 0)
+	require.InDelta(t, 2, retriesDropped(orphanRetryDropQueueFull)-queueFullBefore, 0, "both are queue drops, not failed validations")
 }
 
 // The TTL path runs the eviction function under the same lock as the cap path.
@@ -271,7 +273,7 @@ func TestOrphanEviction_StopCancelsRetryAndAbandonsQueued(t *testing.T) {
 		require.True(t, sm.evictOrphan(chainhash.Hash{id}, &orphanTxAndParents{tx: &bt.Tx{}}))
 	}
 
-	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+	abandonedBefore := orphansLost()
 
 	sm.startOrphanEvictionWorker(t.Context())
 
@@ -299,7 +301,7 @@ func TestOrphanEviction_StopCancelsRetryAndAbandonsQueued(t *testing.T) {
 	require.Zero(t, sm.orphanRetryBytes.Load(), "every queued orphan's bytes are given back")
 
 	// The cancelled retry plus the two still queued.
-	require.InDelta(t, 3, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+	require.InDelta(t, 3, orphansLost()-abandonedBefore, 0)
 }
 
 // The validator client documents an 8 minute floor for a validation's downstream
@@ -387,7 +389,7 @@ func TestOrphanEviction_StopWaitsForARetryThatIgnoresCancellation(t *testing.T) 
 
 	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
 
-	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+	abandonedBefore := orphansLost()
 
 	stopped := make(chan struct{})
 
@@ -398,7 +400,7 @@ func TestOrphanEviction_StopWaitsForARetryThatIgnoresCancellation(t *testing.T) 
 
 	require.Eventually(t, func() bool {
 		return len(sm.evictedOrphans) == 0 &&
-			testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore == 1
+			orphansLost()-abandonedBefore == 1
 	}, 10*time.Second, time.Millisecond, "the queued orphan is abandoned without waiting for the retry")
 
 	select {
@@ -431,12 +433,12 @@ func TestOrphanEviction_CancelledRetryNeverReachesTheValidator(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+	abandonedBefore := orphansLost()
 
 	sm.retryEvictedOrphan(ctx, chainhash.Hash{1}, &bt.Tx{})
 
 	require.Zero(t, calls.Load())
-	require.InDelta(t, 1, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+	require.InDelta(t, 1, orphansLost()-abandonedBefore, 0)
 }
 
 // Queued and retrying orphans are charged to the relay byte budget, so the queue
@@ -453,7 +455,7 @@ func TestOrphanEviction_QueuedOrphansAreChargedToTheRelayBudget(t *testing.T) {
 	sm.evictedOrphans = make(chan evictedOrphan, 2)
 	sm.orphanRetryBytesBudget = size
 
-	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+	abandonedBefore := orphansLost()
 
 	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
 	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
@@ -461,7 +463,7 @@ func TestOrphanEviction_QueuedOrphansAreChargedToTheRelayBudget(t *testing.T) {
 	require.Len(t, sm.evictedOrphans, 1, "the second orphan is over budget although the queue has room")
 	require.Equal(t, size, sm.orphanRetryBytes.Load())
 	require.Zero(t, sm.relayTxBytes.Load(), "retries must not use the budget live relay is admitted against")
-	require.InDelta(t, 1, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+	require.InDelta(t, 1, orphansLost()-abandonedBefore, 0)
 
 	sm.startOrphanEvictionWorker(t.Context())
 	t.Cleanup(sm.stopOrphanEvictionWorker)
@@ -554,13 +556,13 @@ func TestOrphanEviction_NoOrphanIsQueuedOnceTheWorkerHasStopped(t *testing.T) {
 			sm.startOrphanEvictionWorker(ctx)
 			tt.stop(sm, cancel)
 
-			abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+			stoppedBefore := retriesDropped(orphanRetryDropStopped)
 
 			require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
 
 			require.Empty(t, sm.evictedOrphans)
 			require.Zero(t, sm.orphanRetryBytes.Load())
-			require.InDelta(t, 1, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+			require.InDelta(t, 1, retriesDropped(orphanRetryDropStopped)-stoppedBefore, 0)
 		})
 	}
 }
@@ -588,10 +590,16 @@ func TestOrphanEviction_RetryBudgetAdmission(t *testing.T) {
 			sm.evictedOrphans = make(chan evictedOrphan, 2)
 			sm.orphanRetryBytesBudget = tt.budget
 
+			overBudget := retriesDropped(orphanRetryDropOverBudget)
+			failed := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+
 			require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
 			require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
 
 			require.Len(t, sm.evictedOrphans, tt.wantQueued)
+			require.InDelta(t, float64(2-tt.wantQueued), retriesDropped(orphanRetryDropOverBudget)-overBudget, 0)
+			require.InDelta(t, failed, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned), 0,
+				"a drop is not a failed validation")
 			require.Equal(t, int64(tt.wantQueued)*size, sm.orphanRetryBytes.Load())
 		})
 	}
@@ -614,4 +622,15 @@ func TestOrphanEviction_AFullQueueDropsWithoutSerializing(t *testing.T) {
 
 	require.Zero(t, allocs)
 	require.Equal(t, int64(large.Size()), sm.orphanRetryBytes.Load())
+}
+
+// orphansLost counts evicted orphans gone for good: failed their final
+// validation attempt, or dropped without one.
+func orphansLost() float64 {
+	return testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned) + retriesDropped(orphanRetryDropQueueFull) +
+		retriesDropped(orphanRetryDropOverBudget) + retriesDropped(orphanRetryDropStopped)
+}
+
+func retriesDropped(reason string) float64 {
+	return testutil.ToFloat64(prometheusLegacyNetsyncOrphanRetriesDropped.WithLabelValues(reason))
 }
