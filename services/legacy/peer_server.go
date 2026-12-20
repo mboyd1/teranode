@@ -448,9 +448,10 @@ type server struct {
 	wg                   sync.WaitGroup
 	quit                 chan struct{}
 
-	// done is closed when Start returns, after the peer loop has stopped the
-	// sync manager. Server.Stop waits on it. Nil on a server not built by
-	// newServer.
+	// done is closed when Start returns: the peer loop has stopped the sync
+	// manager and every goroutine in wg has finished, including the rebroadcast
+	// handler's last UTXO lookup. Server.Stop waits on it. Nil on a server not
+	// built by newServer.
 	done chan struct{}
 
 	nat        NAT

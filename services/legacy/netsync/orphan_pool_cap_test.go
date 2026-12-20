@@ -3,6 +3,7 @@ package netsync
 import (
 	"context"
 	"encoding/binary"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -628,41 +629,76 @@ func TestOrphanEviction_AFullQueueDropsWithoutSerializing(t *testing.T) {
 }
 
 // A child parked while its evicted parent waited for its retry is woken when
-// that retry accepts the parent, and both are announced: nothing else would
-// wake the child before its own eviction.
+// that retry accepts the parent, and both are announced with the parent's fee:
+// read back from the store when the unlock failed and the response carried none.
 func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 	tracing.SetupMockTracer()
 
-	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
-	parent, child := txs[0], txs[1]
+	tests := []struct {
+		name         string
+		unlockFailed bool
+	}{
+		{name: "accepted"},
+		{name: "accepted with its unlock pending", unlockFailed: true},
+	}
 
-	var validated sync.Map
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			txs := transactions.CreateTestTransactionChainWithCount(t, 4)
+			parent, child := txs[1], txs[2]
 
-	sm := newOrphanEvictionManager(t, func(_ context.Context, tx *bt.Tx) (*meta.Data, error) {
-		validated.Store(tx.TxID(), true)
-		return &meta.Data{}, nil
-	})
+			store := newUnlockFailureStore(t, "netsync_retry_accept_"+strconv.FormatBool(tt.unlockFailed))
+			_, err := store.Create(t.Context(), parent, 1)
+			require.NoError(t, err)
 
-	notifier := &recordingNotifier{MockPeerNotifier: &MockPeerNotifier{}}
-	sm.peerNotifier = notifier
+			stored := &meta.Data{}
+			require.NoError(t, store.GetMeta(t.Context(), parent.TxIDChainHash(), stored))
+			require.NotZero(t, stored.SizeInBytes)
 
-	require.True(t, sm.evictOrphan(*parent.TxIDChainHash(), &orphanTxAndParents{tx: parent}))
+			var validated sync.Map
 
-	parents := txmap.NewSyncedMap[chainhash.Hash, struct{}]()
-	parents.Set(*parent.TxIDChainHash(), struct{}{})
-	sm.orphanTxs.Set(*child.TxIDChainHash(), &orphanTxAndParents{tx: child, parents: parents, addedAt: time.Now()})
+			sm := newOrphanEvictionManager(t, func(_ context.Context, tx *bt.Tx) (*meta.Data, error) {
+				validated.Store(tx.TxID(), true)
 
-	sm.startOrphanEvictionWorker(t.Context())
-	t.Cleanup(sm.stopOrphanEvictionWorker)
+				if tx.TxID() != parent.TxID() {
+					return &meta.Data{}, nil
+				}
 
-	require.Eventually(t, func() bool { return len(notifier.announced()) == 2 }, 10*time.Second, time.Millisecond)
+				if tt.unlockFailed {
+					return nil, unlockFailedErr()
+				}
 
-	_, childValidated := validated.Load(child.TxID())
-	require.True(t, childValidated)
-	require.ElementsMatch(t, []chainhash.Hash{*parent.TxIDChainHash(), *child.TxIDChainHash()}, notifier.announced())
+				return &meta.Data{Fee: stored.Fee, SizeInBytes: stored.SizeInBytes}, nil
+			})
+			sm.utxoStore = store
 
-	_, parked := sm.orphanTxs.Get(*child.TxIDChainHash())
-	require.False(t, parked, "the accepted child leaves the pool")
+			notifier := &recordingNotifier{MockPeerNotifier: &MockPeerNotifier{}}
+			sm.peerNotifier = notifier
+
+			require.True(t, sm.evictOrphan(*parent.TxIDChainHash(), &orphanTxAndParents{tx: parent}))
+
+			parents := txmap.NewSyncedMap[chainhash.Hash, struct{}]()
+			parents.Set(*parent.TxIDChainHash(), struct{}{})
+			sm.orphanTxs.Set(*child.TxIDChainHash(), &orphanTxAndParents{tx: child, parents: parents, addedAt: time.Now()})
+
+			sm.startOrphanEvictionWorker(t.Context())
+			t.Cleanup(sm.stopOrphanEvictionWorker)
+
+			require.Eventually(t, func() bool { return len(notifier.announced()) == 2 }, 10*time.Second, time.Millisecond)
+
+			_, childValidated := validated.Load(child.TxID())
+			require.True(t, childValidated)
+			require.ElementsMatch(t, []chainhash.Hash{*parent.TxIDChainHash(), *child.TxIDChainHash()}, notifier.announced())
+
+			announced, ok := notifier.announcedItem(*parent.TxIDChainHash())
+			require.True(t, ok)
+			require.Equal(t, stored.Fee, announced.Fee)
+			require.Equal(t, stored.SizeInBytes, announced.Size, "a zero size would pass every peer fee filter")
+
+			_, parked := sm.orphanTxs.Get(*child.TxIDChainHash())
+			require.False(t, parked, "the accepted child leaves the pool")
+		})
+	}
 }
 
 // Stop waits for every worker that walks parked children, so once it has begun

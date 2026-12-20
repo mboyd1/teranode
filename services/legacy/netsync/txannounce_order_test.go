@@ -64,6 +64,7 @@ type recordingNotifier struct {
 
 	mu      sync.Mutex
 	batches [][]chainhash.Hash
+	items   map[chainhash.Hash]TxHashAndFee
 }
 
 func (n *recordingNotifier) AnnounceNewTransactions(batch []*TxHashAndFee) {
@@ -80,6 +81,24 @@ func (n *recordingNotifier) AnnounceNewTransactions(batch []*TxHashAndFee) {
 	defer n.mu.Unlock()
 
 	n.batches = append(n.batches, announceHashes(batch))
+
+	if n.items == nil {
+		n.items = make(map[chainhash.Hash]TxHashAndFee)
+	}
+
+	for _, item := range batch {
+		n.items[item.TxHash] = *item
+	}
+}
+
+// announcedItem returns the fee and size last announced for hash.
+func (n *recordingNotifier) announcedItem(hash chainhash.Hash) (TxHashAndFee, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	item, ok := n.items[hash]
+
+	return item, ok
 }
 
 func (n *recordingNotifier) announced() []chainhash.Hash {

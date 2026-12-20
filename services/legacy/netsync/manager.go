@@ -4367,36 +4367,37 @@ func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.
 	// try to process one last time
 	// passing in block height 0, which will default to utxo store block height in validator
 	txMeta, err := sm.validationClient.Validate(ctx, tx, 0)
-	if err != nil {
-		// ErrTxUnlockFailed means the orphan was ACCEPTED - spent, created and delivered to
-		// block assembly - and only an unlock is outstanding, so it is not a validation
-		// failure. Every other Validate call site branches on this code; leaving it out here
-		// costs a misleading "failed to validate" line for a transaction the node took.
-		if errors.Is(err, errors.ErrTxUnlockFailed) {
-			sm.logger.Debugf("evicted orphan transaction %v, it was accepted with its unlock pending", txHash)
-			sm.acceptEvictedOrphan(ctx, txHash, txMeta)
-		} else {
-			// The tx is now dropped for good: it never validated and nothing will
-			// retry it. This is the event that hid the #1214 ghost-spender incident
-			// for ~40 hours, so every abandonment is counted — the metric is the
-			// dashboard signal.
-			//
-			// Only ErrTxMissingParent is demoted to Debugf: the orphan outlived its
-			// wait for a parent that never arrived, which is the normal outcome for a
-			// chunk of orphans during initial sync and carries no operator signal.
-			// ErrTxLocked stays at WARN even though the parking path treats it as an
-			// orphan class alongside ErrTxMissingParent — it means the parent's record
-			// is still two-phase-commit locked pending block-assembly ack, a window
-			// measured in milliseconds, so a lock that outlived the whole orphan TTL
-			// is anomalous rather than routine. Everything else (policy rejection,
-			// storage failure) stays at WARN for the obvious reason.
-			prometheusLegacyNetsyncOrphansAbandoned.Inc()
 
-			if errors.Is(err, errors.ErrTxMissingParent) {
-				sm.logger.Debugf("orphan transaction %v abandoned after eviction, never validated: %v", txHash, err)
-			} else {
-				sm.logger.Warnf("orphan transaction %v abandoned after eviction, never validated: %v", txHash, err)
-			}
+	// ErrTxUnlockFailed means the orphan was ACCEPTED - spent, created and delivered to
+	// block assembly - and only an unlock is outstanding, so it is not a validation
+	// failure. Its metadata does not survive a gRPC error, so it is read back from the
+	// store before the announcement carries its fee.
+	if errors.Is(err, errors.ErrTxUnlockFailed) {
+		sm.logger.Debugf("evicted orphan transaction %v, it was accepted with its unlock pending", txHash)
+	}
+
+	txMeta, err = sm.acceptedMetaOnUnlockFailure(ctx, tx, txMeta, err)
+	if err != nil {
+		// The tx is now dropped for good: it never validated and nothing will
+		// retry it. This is the event that hid the #1214 ghost-spender incident
+		// for ~40 hours, so every abandonment is counted — the metric is the
+		// dashboard signal.
+		//
+		// Only ErrTxMissingParent is demoted to Debugf: the orphan outlived its
+		// wait for a parent that never arrived, which is the normal outcome for a
+		// chunk of orphans during initial sync and carries no operator signal.
+		// ErrTxLocked stays at WARN even though the parking path treats it as an
+		// orphan class alongside ErrTxMissingParent — it means the parent's record
+		// is still two-phase-commit locked pending block-assembly ack, a window
+		// measured in milliseconds, so a lock that outlived the whole orphan TTL
+		// is anomalous rather than routine. Everything else (policy rejection,
+		// storage failure) stays at WARN for the obvious reason.
+		prometheusLegacyNetsyncOrphansAbandoned.Inc()
+
+		if errors.Is(err, errors.ErrTxMissingParent) {
+			sm.logger.Debugf("orphan transaction %v abandoned after eviction, never validated: %v", txHash, err)
+		} else {
+			sm.logger.Warnf("orphan transaction %v abandoned after eviction, never validated: %v", txHash, err)
 		}
 	} else {
 		sm.logger.Debugf("evicted orphan transaction %v", txHash)

@@ -865,9 +865,10 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 // to complete if they're taking too long.
 //
 // Parameters:
-//   - _: Context parameter (unused in the current implementation)
+//   - ctx: Bounds the wait for the server's goroutines to finish
 //
 // Returns an error if the shutdown process encounters problems, or nil on successful shutdown.
+// Returns a service error wrapping ctx.Err() if ctx ends before the server's goroutines finish.
 // Returns nil immediately if the inner server was never initialized (e.g. when Init failed
 // before newServer succeeded), so the daemon error path cannot dereference a nil server.
 func (s *Server) Stop(ctx context.Context) error {
@@ -878,19 +879,21 @@ func (s *Server) Stop(ctx context.Context) error {
 	err := s.server.Stop()
 
 	// The daemon closes the stores and clients once Stop returns, so wait for
-	// the peer loop to stop the sync manager and its workers, which use them.
-	// The service manager's stop context bounds the wait.
+	// every server goroutine that may use them: the peer loop stopping the sync
+	// manager and its workers, and the rest of the server's wait group, such as
+	// the rebroadcast handler's UTXO lookup. The service manager's stop context
+	// bounds the wait.
 	if s.serverStarted.Load() && s.server.done != nil {
 		select {
 		case <-s.server.done:
 		case <-ctx.Done():
-			// Reported, not swallowed: the daemon goes on to close stores the
-			// sync manager may still be using once the service timeout ends.
+			// Reported, not swallowed: the daemon goes on to close stores a
+			// server goroutine may still be using once the service timeout ends.
 			if err != nil {
 				return err
 			}
 
-			return errors.NewServiceError("[Legacy Server] stop timed out waiting for the peer loop and sync manager to finish", ctx.Err())
+			return errors.NewServiceError("[Legacy Server] stop timed out waiting for the server goroutines to finish", ctx.Err())
 		}
 	}
 
