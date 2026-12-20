@@ -123,8 +123,15 @@ const (
 	// orphanEvictionQueueSize bounds the evicted orphans waiting for a worker.
 	// One that does not fit is abandoned without its last attempt: at that
 	// rate the attempt is a luxury, and waiting for room would hold the pool's
-	// write lock.
+	// write lock. The bytes they hold are bounded separately, by charging each
+	// queued or retrying orphan to relayTxBytes.
 	orphanEvictionQueueSize = 256
+
+	// orphanEvictionStopTimeout bounds how long Stop waits for a retry in
+	// progress. A local validator detaches its store writes from the caller's
+	// context, so a retry can outlive its cancellation; Stop then logs and
+	// moves on rather than hanging shutdown on it.
+	orphanEvictionStopTimeout = 30 * time.Second
 
 	// orphanEvictionRetryTimeout bounds one last validation attempt, so a
 	// validator that stops answering cannot park the worker for good. It matches
@@ -235,7 +242,11 @@ type txMsg struct {
 // validation attempt.
 type evictedOrphan struct {
 	txHash chainhash.Hash
-	orphan *orphanTxAndParents
+	tx     *bt.Tx
+
+	// size is the serialized size evictOrphan charged to relayTxBytes. Every
+	// path that takes the orphan off the queue gives it back.
+	size int64
 }
 
 // isCurrentMsg is a message type to be sent across the message channel for
@@ -734,8 +745,16 @@ type SyncManager struct {
 	// runs under the pool's write lock, to orphanEvictionWorker.
 	evictedOrphans chan evictedOrphan
 
-	// orphanRetryTimeout bounds one last validation attempt.
-	orphanRetryTimeout time.Duration
+	// evictionsClosed, under evictionsMu, refuses new evictedOrphans once the
+	// worker is stopping, so nothing is queued after the final drain. evictOrphan
+	// holds the read lock only across a non-blocking send.
+	evictionsMu     sync.RWMutex
+	evictionsClosed bool
+
+	// orphanRetryTimeout bounds one last validation attempt, and
+	// orphanRetryStopTimeout how long Stop waits for one in progress.
+	orphanRetryTimeout     time.Duration
+	orphanRetryStopTimeout time.Duration
 
 	// stopOrphanRetries cancels orphanEvictionWorker, which closes
 	// orphanRetriesDone on exit. Both are nil until it has been started.
@@ -4082,14 +4101,44 @@ func (sm *SyncManager) NewPeer(peer *peerpkg.Peer, done chan struct{}) {
 // so a validation here would serialize all transaction handling behind it. It
 // must not block, which rules out logging too, and it never vetoes: the orphan
 // leaves the pool either way.
+//
+// The queued orphan is charged to relayTxBytes under the same rule as QueueTx,
+// so queued and retrying orphans share the relay memory budget instead of
+// adding to it. One that would take the total over budget is abandoned.
 func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndParents) bool {
+	sm.evictionsMu.RLock()
+	defer sm.evictionsMu.RUnlock()
+
+	if sm.evictionsClosed || sm.evictedOrphans == nil {
+		prometheusLegacyNetsyncOrphansAbandoned.Inc()
+		return true
+	}
+
+	size := int64(orphan.tx.Size())
+
+	if held := sm.relayTxBytes.Add(size); held-size > 0 && held > sm.relayTxBytesBudget {
+		sm.relayTxBytes.Add(-size)
+		prometheusLegacyNetsyncOrphansAbandoned.Inc()
+
+		return true
+	}
+
 	select {
-	case sm.evictedOrphans <- evictedOrphan{txHash: txHash, orphan: orphan}:
+	case sm.evictedOrphans <- evictedOrphan{txHash: txHash, tx: orphan.tx, size: size}:
 	default:
+		sm.relayTxBytes.Add(-size)
 		prometheusLegacyNetsyncOrphansAbandoned.Inc()
 	}
 
 	return true
+}
+
+// closeOrphanEvictions stops evictOrphan queueing. Once it returns, no orphan
+// can join the queue, so a drain that follows is final.
+func (sm *SyncManager) closeOrphanEvictions() {
+	sm.evictionsMu.Lock()
+	sm.evictionsClosed = true
+	sm.evictionsMu.Unlock()
 }
 
 // startOrphanEvictionWorker starts the one worker that retries evicted orphans.
@@ -4106,15 +4155,35 @@ func (sm *SyncManager) startOrphanEvictionWorker(ctx context.Context) {
 	}()
 }
 
-// stopOrphanEvictionWorker cancels any retry in progress and waits for the worker
-// to exit, so no validation outlives the manager.
+// stopOrphanEvictionWorker closes the queue, cancels any retry in progress and
+// waits for the worker to exit. The wait is bounded by orphanRetryStopTimeout:
+// a retry on a local validator can ignore cancellation, and shutdown must not
+// hang on it. If the wait times out, the orphans still queued are abandoned
+// here instead of by the worker.
 func (sm *SyncManager) stopOrphanEvictionWorker() {
+	sm.closeOrphanEvictions()
+
 	if sm.stopOrphanRetries == nil {
+		sm.abandonQueuedOrphans()
 		return
 	}
 
 	sm.stopOrphanRetries()
-	<-sm.orphanRetriesDone
+
+	timeout := sm.orphanRetryStopTimeout
+	if timeout <= 0 {
+		timeout = orphanEvictionStopTimeout
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-sm.orphanRetriesDone:
+	case <-timer.C:
+		sm.logger.Warnf("[SyncManager] evicted orphan retry still running after %s, stopping without it", timeout)
+		sm.abandonQueuedOrphans()
+	}
 }
 
 // orphanEvictionWorker gives evicted orphans their last validation attempt, one
@@ -4122,7 +4191,12 @@ func (sm *SyncManager) stopOrphanEvictionWorker() {
 // and evicted first: a parallel retry of the child could overtake the parent's
 // and fail for good on a parent that was about to be accepted.
 func (sm *SyncManager) orphanEvictionWorker(ctx context.Context) {
-	defer sm.abandonQueuedOrphans()
+	// A worker that exits because its parent context ended, rather than through
+	// Stop, closes admission itself, so its drain is final either way.
+	defer func() {
+		sm.closeOrphanEvictions()
+		sm.abandonQueuedOrphans()
+	}()
 
 	for {
 		select {
@@ -4131,13 +4205,21 @@ func (sm *SyncManager) orphanEvictionWorker(ctx context.Context) {
 		case evicted := <-sm.evictedOrphans:
 			// select picks at random when both are ready.
 			if ctx.Err() != nil {
-				prometheusLegacyNetsyncOrphansAbandoned.Inc()
+				sm.abandonEvictedOrphan(evicted)
 				return
 			}
 
-			sm.retryEvictedOrphan(ctx, evicted.txHash, evicted.orphan)
+			sm.retryEvictedOrphan(ctx, evicted.txHash, evicted.tx)
+			sm.relayTxBytes.Add(-evicted.size)
 		}
 	}
+}
+
+// abandonEvictedOrphan drops a queued orphan without its last attempt, giving
+// back the bytes it was charged.
+func (sm *SyncManager) abandonEvictedOrphan(evicted evictedOrphan) {
+	sm.relayTxBytes.Add(-evicted.size)
+	prometheusLegacyNetsyncOrphansAbandoned.Inc()
 }
 
 // abandonQueuedOrphans accounts for the orphans still queued when the worker
@@ -4145,8 +4227,8 @@ func (sm *SyncManager) orphanEvictionWorker(ctx context.Context) {
 func (sm *SyncManager) abandonQueuedOrphans() {
 	for {
 		select {
-		case <-sm.evictedOrphans:
-			prometheusLegacyNetsyncOrphansAbandoned.Inc()
+		case evicted := <-sm.evictedOrphans:
+			sm.abandonEvictedOrphan(evicted)
 		default:
 			return
 		}
@@ -4155,7 +4237,7 @@ func (sm *SyncManager) abandonQueuedOrphans() {
 
 // retryEvictedOrphan makes the last validation attempt for an orphan the pool
 // has evicted, and accounts for it if it never validated.
-func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.Hash, orphan *orphanTxAndParents) {
+func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.Hash, tx *bt.Tx) {
 	timeout := sm.orphanRetryTimeout
 	if timeout <= 0 {
 		timeout = orphanEvictionRetryTimeout
@@ -4175,7 +4257,7 @@ func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.
 
 	// try to process one last time
 	// passing in block height 0, which will default to utxo store block height in validator
-	if _, err := sm.validationClient.Validate(ctx, orphan.tx, 0); err != nil {
+	if _, err := sm.validationClient.Validate(ctx, tx, 0); err != nil {
 		// ErrTxUnlockFailed means the orphan was ACCEPTED - spent, created and delivered to
 		// block assembly - and only an unlock is outstanding, so it is not a validation
 		// failure. Every other Validate call site branches on this code; leaving it out here
@@ -5247,6 +5329,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// orphanEvictionWorker.
 	sm.evictedOrphans = make(chan evictedOrphan, orphanEvictionQueueSize)
 	sm.orphanRetryTimeout = orphanEvictionRetryTimeout
+	sm.orphanRetryStopTimeout = orphanEvictionStopTimeout
 	sm.orphanTxs.WithEvictionFunction(sm.evictOrphan)
 
 	sm.startOrphanEvictionWorker(ctx)

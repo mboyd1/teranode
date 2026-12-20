@@ -63,6 +63,7 @@ func newOrphanEvictionManager(t *testing.T, validate func(context.Context, *bt.T
 	sm.ctx = t.Context()
 	sm.evictedOrphans = make(chan evictedOrphan, 1)
 	sm.orphanRetryTimeout = time.Minute
+	sm.relayTxBytesBudget = 1 << 30
 
 	sm.orphanTxs.Stop()
 	sm.orphanTxs = expiringmap.New[chainhash.Hash, *orphanTxAndParents](time.Hour).WithMaxSize(1)
@@ -293,6 +294,7 @@ func TestOrphanEviction_StopCancelsRetryAndAbandonsQueued(t *testing.T) {
 
 	require.Equal(t, int32(1), calls.Load(), "no retry may start after stopping")
 	require.Empty(t, sm.evictedOrphans)
+	require.Zero(t, sm.relayTxBytes.Load(), "every queued orphan's bytes are given back")
 
 	// The cancelled retry plus the two still queued.
 	require.InDelta(t, 3, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
@@ -353,5 +355,130 @@ func TestOrphanEviction_WorkerRetriesInEvictionOrderOneAtATime(t *testing.T) {
 	case <-started:
 	case <-time.After(10 * time.Second):
 		t.Fatal("the child's retry never started")
+	}
+}
+
+// A local validator can ignore cancellation. Stop must still return within its
+// bound, and abandon what is queued rather than leave it charged and uncounted.
+func TestOrphanEviction_StopDoesNotWaitForARetryThatIgnoresCancellation(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+		close(entered)
+		<-release // deaf to ctx, like a detached store write
+
+		return &meta.Data{}, nil
+	})
+	sm.evictedOrphans = make(chan evictedOrphan, 2)
+	sm.orphanRetryStopTimeout = 50 * time.Millisecond
+
+	defer func() {
+		close(release)
+		<-sm.orphanRetriesDone
+	}()
+
+	sm.startOrphanEvictionWorker(t.Context())
+
+	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first retry never started")
+	}
+
+	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
+
+	size := int64((&bt.Tx{}).Size())
+	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+
+	stopped := make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+		sm.stopOrphanEvictionWorker()
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop waited on a retry that ignores cancellation")
+	}
+
+	require.Empty(t, sm.evictedOrphans)
+	require.InDelta(t, 1, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+	require.Equal(t, size, sm.relayTxBytes.Load(), "only the stuck retry still holds its bytes")
+}
+
+// Queued and retrying orphans are charged to the relay byte budget, so the queue
+// cannot hold transactions beyond it. A finished retry gives its bytes back.
+func TestOrphanEviction_QueuedOrphansAreChargedToTheRelayBudget(t *testing.T) {
+	validated := make(chan struct{}, 1)
+
+	sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+		validated <- struct{}{}
+		return &meta.Data{}, nil
+	})
+
+	size := int64((&bt.Tx{}).Size())
+	sm.evictedOrphans = make(chan evictedOrphan, 2)
+	sm.relayTxBytesBudget = size
+
+	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+
+	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
+	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
+
+	require.Len(t, sm.evictedOrphans, 1, "the second orphan is over budget although the queue has room")
+	require.Equal(t, size, sm.relayTxBytes.Load())
+	require.InDelta(t, 1, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+
+	sm.startOrphanEvictionWorker(t.Context())
+	t.Cleanup(sm.stopOrphanEvictionWorker)
+
+	select {
+	case <-validated:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the queued orphan never got its last validation attempt")
+	}
+
+	require.Eventually(t, func() bool { return sm.relayTxBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
+}
+
+// Once the worker has gone, whether through Stop or because its parent context
+// ended, an eviction is abandoned at once instead of queued with no consumer.
+func TestOrphanEviction_NoOrphanIsQueuedOnceTheWorkerHasStopped(t *testing.T) {
+	tests := []struct {
+		name string
+		stop func(sm *SyncManager, cancel context.CancelFunc)
+	}{
+		{"stopped", func(sm *SyncManager, _ context.CancelFunc) { sm.stopOrphanEvictionWorker() }},
+		{"parent context ended", func(sm *SyncManager, cancel context.CancelFunc) {
+			cancel()
+			<-sm.orphanRetriesDone
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+				return &meta.Data{}, nil
+			})
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			sm.startOrphanEvictionWorker(ctx)
+			tt.stop(sm, cancel)
+
+			abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+
+			require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
+
+			require.Empty(t, sm.evictedOrphans)
+			require.Zero(t, sm.relayTxBytes.Load())
+			require.InDelta(t, 1, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
+		})
 	}
 }

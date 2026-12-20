@@ -1100,7 +1100,7 @@ func TestEvictOrphan_RefusedWhileSyncing(t *testing.T) {
 
 			refusedBefore := sm.orphanEvictionGate.RefusedTotal()
 
-			sm.retryEvictedOrphan(t.Context(), *orphan.TxIDChainHash(), &orphanTxAndParents{tx: orphan, addedAt: time.Now()})
+			sm.retryEvictedOrphan(t.Context(), *orphan.TxIDChainHash(), orphan)
 
 			_, getErr := store.Get(t.Context(), orphan.TxIDChainHash())
 
