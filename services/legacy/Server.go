@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -78,6 +79,10 @@ type Server struct {
 
 	// server is the internal server implementation
 	server *server
+
+	// serverStarted records that Start launched server.Start, so Stop knows
+	// whether there is a peer loop to wait for.
+	serverStarted atomic.Bool
 
 	// lastHash stores the most recent block hash
 	lastHash *chainhash.Hash
@@ -788,6 +793,7 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	}
 
 	s.logger.Infof("[Legacy Server] Starting internal server...")
+	s.serverStarted.Store(true)
 	go s.server.Start()
 	s.logger.Infof("[Legacy Server] Internal server started on port %s", s.settings.Legacy.GRPCListenAddress) // urlsafe: a host:port listen address, no userinfo
 
@@ -864,10 +870,23 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 // Returns an error if the shutdown process encounters problems, or nil on successful shutdown.
 // Returns nil immediately if the inner server was never initialized (e.g. when Init failed
 // before newServer succeeded), so the daemon error path cannot dereference a nil server.
-func (s *Server) Stop(_ context.Context) error {
+func (s *Server) Stop(ctx context.Context) error {
 	if s.server == nil {
 		return nil
 	}
 
-	return s.server.Stop()
+	err := s.server.Stop()
+
+	// The daemon closes the stores and clients once Stop returns, so wait for
+	// the peer loop to stop the sync manager and its workers, which use them.
+	// The service manager's stop context bounds the wait.
+	if s.serverStarted.Load() && s.server.done != nil {
+		select {
+		case <-s.server.done:
+		case <-ctx.Done():
+			s.logger.Warnf("[Legacy Server] stop timed out waiting for the peer loop and sync manager to finish: %v", ctx.Err())
+		}
+	}
+
+	return err
 }

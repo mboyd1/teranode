@@ -447,9 +447,15 @@ type server struct {
 	peerHeightsUpdate    chan updatePeerHeightsMsg
 	wg                   sync.WaitGroup
 	quit                 chan struct{}
-	nat                  NAT
-	timeSource           blockchain2.MedianTimeSource
-	services             wire.ServiceFlag
+
+	// done is closed when Start returns, after the peer loop has stopped the
+	// sync manager. Server.Stop waits on it. Nil on a server not built by
+	// newServer.
+	done chan struct{}
+
+	nat        NAT
+	timeSource blockchain2.MedianTimeSource
+	services   wire.ServiceFlag
 
 	// droppedRebroadcastAdds counts AddRebroadcastInventory calls that
 	// failed their non-blocking send because modifyRebroadcastInv was
@@ -3299,6 +3305,10 @@ func (s *server) Start() {
 	}
 
 	s.WaitForShutdown()
+
+	if s.done != nil {
+		close(s.done)
+	}
 }
 
 // Stop gracefully shuts down the server by stopping and disconnecting all
@@ -3588,6 +3598,7 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 		relayInv:             make(chan relayMsg, cfg.MaxPeers),
 		broadcast:            make(chan broadcastMsg, cfg.MaxPeers),
 		quit:                 make(chan struct{}),
+		done:                 make(chan struct{}),
 		modifyRebroadcastInv: make(chan interface{}, modifyRebroadcastInvBuffer),
 		rebroadcastTip:       make(chan struct{}, 1),
 		rebroadcastTipDelay:  rebroadcastTipDelay,

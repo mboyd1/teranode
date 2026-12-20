@@ -151,3 +151,75 @@ func TestServerUnbanPeer_LiftsAnIPOrSubnetBeforeItReturns(t *testing.T) {
 	_, err = s.UnbanPeer(t.Context(), &peer_api.UnbanPeerRequest{Addr: "not-an-address"})
 	require.Error(t, err)
 }
+
+// Stop must not return while the peer loop is still stopping the sync manager:
+// the daemon closes the stores its workers use once Stop returns. The service
+// manager's stop context still bounds the wait.
+func TestStop_WaitsForThePeerLoopWithinTheStopContext(t *testing.T) {
+	tests := []struct {
+		name    string
+		release bool // the peer loop finishes while Stop waits
+	}{
+		{name: "the peer loop finishes", release: true},
+		{name: "the stop context ends first", release: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bl := emptyWritableBanList(t)
+			release := make(chan struct{})
+
+			inner := &server{
+				ctx:                  t.Context(),
+				logger:               ulogger.TestLogger{},
+				banList:              bl,
+				banChan:              bl.Subscribe(),
+				query:                make(chan interface{}),
+				modifyRebroadcastInv: make(chan interface{}, modifyRebroadcastInvBuffer),
+				rebroadcastTip:       make(chan struct{}, 1),
+				relayInv:             make(chan relayMsg, 16),
+				quit:                 make(chan struct{}),
+				done:                 make(chan struct{}),
+			}
+			inner.runPeerLoop = func() {
+				defer inner.wg.Done()
+
+				<-inner.quit
+				<-release // stands in for SyncManager.Stop joining its workers
+			}
+
+			s := &Server{logger: ulogger.TestLogger{}, settings: &settings.Settings{}, server: inner}
+			s.serverStarted.Store(true)
+
+			go inner.Start()
+
+			stopCtx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+
+			stopped := make(chan struct{})
+
+			go func() {
+				defer close(stopped)
+				require.NoError(t, s.Stop(stopCtx))
+			}()
+
+			select {
+			case <-stopped:
+				t.Fatal("Stop returned while the peer loop was still stopping")
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			if tt.release {
+				close(release)
+			} else {
+				defer close(release)
+			}
+
+			select {
+			case <-stopped:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Stop did not return")
+			}
+		})
+	}
+}

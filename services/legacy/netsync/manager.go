@@ -124,7 +124,7 @@ const (
 	// One that does not fit is abandoned without its last attempt: at that
 	// rate the attempt is a luxury, and waiting for room would hold the pool's
 	// write lock. The bytes they hold are bounded separately, by charging each
-	// queued or retrying orphan to relayTxBytes.
+	// queued or retrying orphan's serialized size to relayTxBytes.
 	orphanEvictionQueueSize = 256
 
 	// orphanEvictionStopWarnInterval is how often Stop logs while it waits for
@@ -243,12 +243,16 @@ type txMsg struct {
 // validation attempt.
 type evictedOrphan struct {
 	txHash chainhash.Hash
-	tx     *bt.Tx
 
-	// size is what evictOrphan charged to relayTxBytes: the extended size,
-	// since a local validation that stopped on a missing parent leaves the
-	// inputs it resolved carrying their previous scripts. Every path that
-	// takes the orphan off the queue gives it back.
+	// raw is the orphan's standard serialization, not its *bt.Tx: the pool's
+	// pointer can still be inside a validation started by
+	// processOrphanTransactions, which writes previous outputs into its
+	// inputs, and the retry must neither read those nor validate the same
+	// inputs alongside it. The worker parses its own copy.
+	raw []byte
+
+	// size is what evictOrphan charged to relayTxBytes, len(raw). Every path
+	// that takes the orphan off the queue gives it back.
 	size int64
 }
 
@@ -738,11 +742,16 @@ type SyncManager struct {
 	peerNotifier PeerNotifier
 	started      int32
 	shutdown     int32
-	orphanTxs    *expiringmap.ExpiringMap[chainhash.Hash, *orphanTxAndParents]
-	chainParams  *chaincfg.Params
-	msgChan      chan interface{}
-	handlerDone  chan struct{}
-	quit         chan struct{}
+
+	// stopDone is closed when the first Stop has finished, so a concurrent Stop
+	// waits for it rather than returning while the first is still joining
+	// workers that use the daemon's stores. Nil on a manager not built by New.
+	stopDone    chan struct{}
+	orphanTxs   *expiringmap.ExpiringMap[chainhash.Hash, *orphanTxAndParents]
+	chainParams *chaincfg.Params
+	msgChan     chan interface{}
+	handlerDone chan struct{}
+	quit        chan struct{}
 
 	// evictedOrphans carries orphans from the pool's eviction function, which
 	// runs under the pool's write lock, to orphanEvictionWorker.
@@ -4117,7 +4126,9 @@ func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndPar
 		return true
 	}
 
-	size := int64(min(orphan.tx.ExtendedSize(), math.MaxInt64))
+	// Size and Bytes read only the standard fields, which no validation
+	// writes, so they are safe against one still running on this pointer.
+	size := int64(orphan.tx.Size())
 
 	if held := sm.relayTxBytes.Add(size); held-size > 0 && held > sm.relayTxBytesBudget {
 		sm.relayTxBytes.Add(-size)
@@ -4127,7 +4138,7 @@ func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndPar
 	}
 
 	select {
-	case sm.evictedOrphans <- evictedOrphan{txHash: txHash, tx: orphan.tx, size: size}:
+	case sm.evictedOrphans <- evictedOrphan{txHash: txHash, raw: orphan.tx.Bytes(), size: size}:
 	default:
 		sm.relayTxBytes.Add(-size)
 		prometheusLegacyNetsyncOrphansAbandoned.Inc()
@@ -4217,7 +4228,15 @@ func (sm *SyncManager) orphanEvictionWorker(ctx context.Context) {
 				return
 			}
 
-			sm.retryEvictedOrphan(ctx, evicted.txHash, evicted.tx)
+			tx, err := bt.NewTxFromBytes(evicted.raw)
+			if err != nil {
+				sm.logger.Warnf("[SyncManager] evicted orphan %v could not be parsed for its last attempt: %v", evicted.txHash, err)
+				sm.abandonEvictedOrphan(evicted)
+
+				continue
+			}
+
+			sm.retryEvictedOrphan(ctx, evicted.txHash, tx)
 			sm.relayTxBytes.Add(-evicted.size)
 		}
 	}
@@ -4983,7 +5002,16 @@ func (sm *SyncManager) Stop() error {
 	if atomic.AddInt32(&sm.shutdown, 1) != 1 {
 		sm.logger.Warnf("Sync manager is already in the process of " +
 			"shutting down")
+
+		if sm.stopDone != nil {
+			<-sm.stopDone
+		}
+
 		return nil
+	}
+
+	if sm.stopDone != nil {
+		defer close(sm.stopDone)
 	}
 
 	sm.logger.Infof("Sync manager shutting down")
@@ -5253,6 +5281,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		// feeEstimator:            config.FeeEstimator,
 		minSyncPeerNetworkSpeed: config.MinSyncPeerNetworkSpeed,
 		handlerDone:             make(chan struct{}),
+		stopDone:                make(chan struct{}),
 		// teranode stores etc.
 		logger:            logger,
 		blockchainClient:  deps.BlockchainClient,

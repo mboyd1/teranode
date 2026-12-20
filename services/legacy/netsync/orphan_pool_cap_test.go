@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -448,25 +449,14 @@ func TestOrphanEviction_QueuedOrphansAreChargedToTheRelayBudget(t *testing.T) {
 		return &meta.Data{}, nil
 	})
 
-	// A local validation that stopped on a missing parent leaves resolved inputs
-	// carrying their previous scripts, which the charge must include.
-	extended := func() *bt.Tx {
-		tx := bt.NewTx()
-		tx.Inputs = append(tx.Inputs, &bt.Input{PreviousTxScript: bscript.NewFromBytes(make([]byte, 4096))})
-
-		return tx
-	}
-
-	size := int64(extended().ExtendedSize())
-	require.Greater(t, size, int64(extended().Size())+4000)
-
+	size := int64((&bt.Tx{}).Size())
 	sm.evictedOrphans = make(chan evictedOrphan, 2)
 	sm.relayTxBytesBudget = size
 
 	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
 
-	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: extended()}))
-	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: extended()}))
+	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
+	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
 
 	require.Len(t, sm.evictedOrphans, 1, "the second orphan is over budget although the queue has room")
 	require.Equal(t, size, sm.relayTxBytes.Load())
@@ -482,6 +472,59 @@ func TestOrphanEviction_QueuedOrphansAreChargedToTheRelayBudget(t *testing.T) {
 	}
 
 	require.Eventually(t, func() bool { return sm.relayTxBytes.Load() == 0 }, 10*time.Second, time.Millisecond)
+}
+
+// The pool's pointer can still be inside a validation that writes previous
+// outputs into its inputs. The retry gets its own copy, without them, and the
+// queue holds and is charged only the standard serialization.
+func TestOrphanEviction_RetryValidatesItsOwnCopy(t *testing.T) {
+	got := make(chan *bt.Tx, 1)
+
+	sm := newOrphanEvictionManager(t, func(_ context.Context, tx *bt.Tx) (*meta.Data, error) {
+		got <- tx
+		return &meta.Data{}, nil
+	})
+
+	orphan := transactions.CreateTestTransactionChainWithCount(t, 3)[1]
+	orphan.Inputs[0].PreviousTxScript = bscript.NewFromBytes(make([]byte, 4096))
+	orphan.Inputs[0].PreviousTxSatoshis = 1
+
+	stop := make(chan struct{})
+	writes := make(chan struct{})
+
+	go func() { // keeps writing as a local validation would, for the race detector
+		defer close(writes)
+
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				orphan.Inputs[0].PreviousTxSatoshis++
+			}
+		}
+	}()
+
+	require.True(t, sm.evictOrphan(*orphan.TxIDChainHash(), &orphanTxAndParents{tx: orphan}))
+	require.Equal(t, int64(orphan.Size()), sm.relayTxBytes.Load())
+
+	sm.startOrphanEvictionWorker(t.Context())
+	t.Cleanup(sm.stopOrphanEvictionWorker)
+
+	var retried *bt.Tx
+
+	select {
+	case retried = <-got:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the evicted orphan never got its last validation attempt")
+	}
+
+	close(stop)
+	<-writes
+
+	require.NotSame(t, orphan, retried)
+	require.Equal(t, orphan.TxID(), retried.TxID())
+	require.Nil(t, retried.Inputs[0].PreviousTxScript)
 }
 
 // Once the worker has gone, whether through Stop or because its parent context

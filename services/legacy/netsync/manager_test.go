@@ -1261,3 +1261,63 @@ func TestNew_WiresEveryDependency(t *testing.T) {
 	require.NotNil(t, rules, "New must build header rules from the blockchain client")
 	require.Same(t, deps.BlockchainClient, rules.trunk)
 }
+
+// A second Stop, from the peer loop or the context watcher, must wait for the
+// first to finish joining the eviction worker, or the daemon can close the
+// stores a retry still uses.
+func TestStop_ConcurrentCallerWaitsForTheFirst(t *testing.T) {
+	ctx := &testContext{}
+	require.NoError(t, ctx.Setup(t, &testConfig{
+		dbName:      "TestStopConcurrentCallerWaits",
+		chainParams: &chaincfg.MainNetParams,
+	}))
+
+	defer ctx.Teardown()
+
+	sm := ctx.syncManager
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	sm.validationClient = &validator.MockValidator{ValidateFunc: func(context.Context, *bt.Tx) (*meta.Data, error) {
+		close(entered)
+		<-release // deaf to cancellation, like a detached local store write
+
+		return &meta.Data{}, nil
+	}}
+
+	sm.Start()
+
+	tx := transactions.CreateTestTransactionChainWithCount(t, 3)[1]
+	require.True(t, sm.evictOrphan(*tx.TxIDChainHash(), &orphanTxAndParents{tx: tx}))
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the evicted orphan's retry never started")
+	}
+
+	first := make(chan struct{})
+	second := make(chan struct{})
+
+	go func() { defer close(first); _ = sm.Stop() }()
+
+	require.Eventually(t, func() bool { return atomic.LoadInt32(&sm.shutdown) >= 1 }, 10*time.Second, time.Millisecond)
+
+	go func() { defer close(second); _ = sm.Stop() }()
+
+	select {
+	case <-second:
+		t.Fatal("the second Stop returned while the first was still joining the retry")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+
+	for _, done := range []chan struct{}{first, second} {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Stop did not return once the retry finished")
+		}
+	}
+}
