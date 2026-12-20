@@ -631,7 +631,8 @@ func TestOrphanEviction_AFullQueueDropsWithoutSerializing(t *testing.T) {
 
 // A child parked while its evicted parent waited for its retry is woken when
 // that retry accepts the parent, and both are announced with the parent's fee:
-// read back from the store when the unlock failed, or none if that read stalls.
+// read back from the store when the unlock failed, or none if that read stalls,
+// even when the parent's validation used up the whole retry deadline.
 func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 	tracing.SetupMockTracer()
 
@@ -639,10 +640,12 @@ func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 		name         string
 		unlockFailed bool
 		metaStalls   bool // the fee read blocks until its context ends
+		atDeadline   bool // the parent's validation answers after the retry deadline ends
 	}{
 		{name: "accepted"},
 		{name: "accepted with its unlock pending", unlockFailed: true},
 		{name: "accepted with its unlock pending and a stalled store", unlockFailed: true, metaStalls: true},
+		{name: "accepted after the retry deadline ends, with a stalled store", unlockFailed: true, metaStalls: true, atDeadline: true},
 	}
 
 	for i, tt := range tests {
@@ -667,6 +670,11 @@ func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 					return &meta.Data{}, nil
 				}
 
+				if tt.atDeadline {
+					// MockValidator hands on no context, so outlast the retry deadline.
+					time.Sleep(100 * time.Millisecond)
+				}
+
 				if tt.unlockFailed {
 					return nil, unlockFailedErr()
 				}
@@ -679,6 +687,10 @@ func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 				// The retry's own deadline is a minute, past require.Eventually below.
 				sm.utxoStore = &stallingMetaStore{Store: store}
 				sm.orphanRetryMetaTimeout = 50 * time.Millisecond
+			}
+
+			if tt.atDeadline {
+				sm.orphanRetryTimeout = 50 * time.Millisecond
 			}
 
 			notifier := &recordingNotifier{MockPeerNotifier: &MockPeerNotifier{}}

@@ -4346,14 +4346,17 @@ func (sm *SyncManager) abandonQueuedOrphans() {
 }
 
 // retryEvictedOrphan makes the last validation attempt for an orphan the pool
-// has evicted, and accounts for it if it never validated.
-func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.Hash, tx *bt.Tx) {
+// has evicted, and accounts for it if it never validated. The retry deadline
+// covers that one validation; an accepted orphan's fee read and its parked
+// children run under workerCtx, as a relayed tx's do, so a validation that
+// used most of the deadline does not leave its children stranded.
+func (sm *SyncManager) retryEvictedOrphan(workerCtx context.Context, txHash chainhash.Hash, tx *bt.Tx) {
 	timeout := sm.orphanRetryTimeout
 	if timeout <= 0 {
 		timeout = orphanEvictionRetryTimeout
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(workerCtx, timeout)
 	defer cancel()
 
 	// An orphan parked while RUNNING can be evicted after the node falls back
@@ -4389,7 +4392,7 @@ func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.
 			metaTimeout = orphanEvictionMetaTimeout
 		}
 
-		metaCtx, metaCancel := context.WithTimeout(ctx, metaTimeout)
+		metaCtx, metaCancel := context.WithTimeout(workerCtx, metaTimeout)
 		txMeta, err = sm.acceptedMetaOnUnlockFailure(metaCtx, tx, txMeta, err)
 
 		metaCancel()
@@ -4419,7 +4422,7 @@ func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.
 		}
 	} else {
 		sm.logger.Debugf("evicted orphan transaction %v", txHash)
-		sm.acceptEvictedOrphan(ctx, txHash, txMeta)
+		sm.acceptEvictedOrphan(workerCtx, txHash, txMeta)
 	}
 }
 
