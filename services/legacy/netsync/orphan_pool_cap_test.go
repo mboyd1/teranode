@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -630,24 +631,26 @@ func TestOrphanEviction_AFullQueueDropsWithoutSerializing(t *testing.T) {
 
 // A child parked while its evicted parent waited for its retry is woken when
 // that retry accepts the parent, and both are announced with the parent's fee:
-// read back from the store when the unlock failed and the response carried none.
+// read back from the store when the unlock failed, or none if that read stalls.
 func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 	tracing.SetupMockTracer()
 
 	tests := []struct {
 		name         string
 		unlockFailed bool
+		metaStalls   bool // the fee read blocks until its context ends
 	}{
 		{name: "accepted"},
 		{name: "accepted with its unlock pending", unlockFailed: true},
+		{name: "accepted with its unlock pending and a stalled store", unlockFailed: true, metaStalls: true},
 	}
 
-	for _, tt := range tests {
+	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			txs := transactions.CreateTestTransactionChainWithCount(t, 4)
 			parent, child := txs[1], txs[2]
 
-			store := newUnlockFailureStore(t, "netsync_retry_accept_"+strconv.FormatBool(tt.unlockFailed))
+			store := newUnlockFailureStore(t, "netsync_retry_accept_"+strconv.Itoa(i))
 			_, err := store.Create(t.Context(), parent, 1)
 			require.NoError(t, err)
 
@@ -672,6 +675,12 @@ func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 			})
 			sm.utxoStore = store
 
+			if tt.metaStalls {
+				// The retry's own deadline is a minute, past require.Eventually below.
+				sm.utxoStore = &stallingMetaStore{Store: store}
+				sm.orphanRetryMetaTimeout = 50 * time.Millisecond
+			}
+
 			notifier := &recordingNotifier{MockPeerNotifier: &MockPeerNotifier{}}
 			sm.peerNotifier = notifier
 
@@ -692,6 +701,13 @@ func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 
 			announced, ok := notifier.announcedItem(*parent.TxIDChainHash())
 			require.True(t, ok)
+
+			if tt.metaStalls {
+				require.Zero(t, announced.Size, "announced without a fee rather than held")
+
+				return
+			}
+
 			require.Equal(t, stored.Fee, announced.Fee)
 			require.Equal(t, stored.SizeInBytes, announced.Size, "a zero size would pass every peer fee filter")
 
@@ -699,6 +715,18 @@ func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 			require.False(t, parked, "the accepted child leaves the pool")
 		})
 	}
+}
+
+// stallingMetaStore is a UTXO store whose metadata read blocks until its
+// context ends, as a degraded store's would.
+type stallingMetaStore struct {
+	utxo.Store
+}
+
+func (s *stallingMetaStore) GetMeta(ctx context.Context, _ *chainhash.Hash, _ *meta.Data) error {
+	<-ctx.Done()
+
+	return ctx.Err()
 }
 
 // Stop waits for every worker that walks parked children, so once it has begun

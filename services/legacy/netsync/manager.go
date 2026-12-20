@@ -149,6 +149,12 @@ const (
 	// it: a child would then fail on a parent that is still being accepted.
 	orphanEvictionRetryTimeout = 10 * time.Minute
 
+	// orphanEvictionMetaTimeout bounds the store read that recovers the fee of
+	// an orphan accepted with its unlock pending. A stalled read must not spend
+	// the retry's deadline, which still has to cover waking its parked children,
+	// nor hold the one worker while its queue fills.
+	orphanEvictionMetaTimeout = 30 * time.Second
+
 	// recentlyFailedBlocksMaxTracked bounds recentlyFailedBlocks. Legacy sync
 	// only has a handful of failing block hashes in flight, but capping the map
 	// guarantees a pathological stream of distinct failing hashes can never grow
@@ -782,6 +788,9 @@ type SyncManager struct {
 	// orphanRetryStopWarn is how often Stop logs while it waits for one.
 	orphanRetryTimeout  time.Duration
 	orphanRetryStopWarn time.Duration
+
+	// orphanRetryMetaTimeout bounds the fee read after an unlock failure.
+	orphanRetryMetaTimeout time.Duration
 
 	// stopOrphanRetries cancels orphanEvictionWorker, which closes
 	// orphanRetriesDone on exit. Both are nil until it has been started.
@@ -4371,12 +4380,21 @@ func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.
 	// ErrTxUnlockFailed means the orphan was ACCEPTED - spent, created and delivered to
 	// block assembly - and only an unlock is outstanding, so it is not a validation
 	// failure. Its metadata does not survive a gRPC error, so it is read back from the
-	// store before the announcement carries its fee.
+	// store before the announcement carries its fee, under its own short deadline.
 	if errors.Is(err, errors.ErrTxUnlockFailed) {
 		sm.logger.Debugf("evicted orphan transaction %v, it was accepted with its unlock pending", txHash)
+
+		metaTimeout := sm.orphanRetryMetaTimeout
+		if metaTimeout <= 0 {
+			metaTimeout = orphanEvictionMetaTimeout
+		}
+
+		metaCtx, metaCancel := context.WithTimeout(ctx, metaTimeout)
+		txMeta, err = sm.acceptedMetaOnUnlockFailure(metaCtx, tx, txMeta, err)
+
+		metaCancel()
 	}
 
-	txMeta, err = sm.acceptedMetaOnUnlockFailure(ctx, tx, txMeta, err)
 	if err != nil {
 		// The tx is now dropped for good: it never validated and nothing will
 		// retry it. This is the event that hid the #1214 ghost-spender incident
@@ -5494,6 +5512,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	sm.orphanRetryBytesBudget = orphanRetryBudget(sm.relayTxBytesBudget)
 	sm.orphanRetryTimeout = orphanEvictionRetryTimeout
 	sm.orphanRetryStopWarn = orphanEvictionStopWarnInterval
+	sm.orphanRetryMetaTimeout = orphanEvictionMetaTimeout
 	sm.orphanTxs.WithEvictionFunction(sm.evictOrphan)
 
 	sm.startOrphanEvictionWorker(ctx)
