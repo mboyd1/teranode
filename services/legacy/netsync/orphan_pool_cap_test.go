@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -358,9 +359,9 @@ func TestOrphanEviction_WorkerRetriesInEvictionOrderOneAtATime(t *testing.T) {
 	}
 }
 
-// A local validator can ignore cancellation. Stop must still return within its
-// bound, and abandon what is queued rather than leave it charged and uncounted.
-func TestOrphanEviction_StopDoesNotWaitForARetryThatIgnoresCancellation(t *testing.T) {
+// A local validator can ignore cancellation. Stop still waits for the retry, so
+// it cannot run against closed stores, but abandons what is queued at once.
+func TestOrphanEviction_StopWaitsForARetryThatIgnoresCancellation(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 
@@ -371,12 +372,7 @@ func TestOrphanEviction_StopDoesNotWaitForARetryThatIgnoresCancellation(t *testi
 		return &meta.Data{}, nil
 	})
 	sm.evictedOrphans = make(chan evictedOrphan, 2)
-	sm.orphanRetryStopTimeout = 50 * time.Millisecond
-
-	defer func() {
-		close(release)
-		<-sm.orphanRetriesDone
-	}()
+	sm.orphanRetryStopWarn = 10 * time.Millisecond
 
 	sm.startOrphanEvictionWorker(t.Context())
 
@@ -390,7 +386,6 @@ func TestOrphanEviction_StopDoesNotWaitForARetryThatIgnoresCancellation(t *testi
 
 	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
 
-	size := int64((&bt.Tx{}).Size())
 	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
 
 	stopped := make(chan struct{})
@@ -400,15 +395,47 @@ func TestOrphanEviction_StopDoesNotWaitForARetryThatIgnoresCancellation(t *testi
 		sm.stopOrphanEvictionWorker()
 	}()
 
+	require.Eventually(t, func() bool {
+		return len(sm.evictedOrphans) == 0 &&
+			testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore == 1
+	}, 10*time.Second, time.Millisecond, "the queued orphan is abandoned without waiting for the retry")
+
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while a retry was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+
 	select {
 	case <-stopped:
 	case <-time.After(10 * time.Second):
-		t.Fatal("Stop waited on a retry that ignores cancellation")
+		t.Fatal("Stop did not return once the retry finished")
 	}
 
-	require.Empty(t, sm.evictedOrphans)
+	require.Zero(t, sm.relayTxBytes.Load())
+}
+
+// A retry whose context ended while the gate read the FSM state must not reach
+// the validator: a batched validation is queued before it waits.
+func TestOrphanEviction_CancelledRetryNeverReachesTheValidator(t *testing.T) {
+	var calls atomic.Int32
+
+	sm := newOrphanEvictionManager(t, func(context.Context, *bt.Tx) (*meta.Data, error) {
+		calls.Add(1)
+		return &meta.Data{}, nil
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
+
+	sm.retryEvictedOrphan(ctx, chainhash.Hash{1}, &bt.Tx{})
+
+	require.Zero(t, calls.Load())
 	require.InDelta(t, 1, testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)-abandonedBefore, 0)
-	require.Equal(t, size, sm.relayTxBytes.Load(), "only the stuck retry still holds its bytes")
 }
 
 // Queued and retrying orphans are charged to the relay byte budget, so the queue
@@ -421,14 +448,25 @@ func TestOrphanEviction_QueuedOrphansAreChargedToTheRelayBudget(t *testing.T) {
 		return &meta.Data{}, nil
 	})
 
-	size := int64((&bt.Tx{}).Size())
+	// A local validation that stopped on a missing parent leaves resolved inputs
+	// carrying their previous scripts, which the charge must include.
+	extended := func() *bt.Tx {
+		tx := bt.NewTx()
+		tx.Inputs = append(tx.Inputs, &bt.Input{PreviousTxScript: bscript.NewFromBytes(make([]byte, 4096))})
+
+		return tx
+	}
+
+	size := int64(extended().ExtendedSize())
+	require.Greater(t, size, int64(extended().Size())+4000)
+
 	sm.evictedOrphans = make(chan evictedOrphan, 2)
 	sm.relayTxBytesBudget = size
 
 	abandonedBefore := testutil.ToFloat64(prometheusLegacyNetsyncOrphansAbandoned)
 
-	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: &bt.Tx{}}))
-	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: &bt.Tx{}}))
+	require.True(t, sm.evictOrphan(chainhash.Hash{1}, &orphanTxAndParents{tx: extended()}))
+	require.True(t, sm.evictOrphan(chainhash.Hash{2}, &orphanTxAndParents{tx: extended()}))
 
 	require.Len(t, sm.evictedOrphans, 1, "the second orphan is over budget although the queue has room")
 	require.Equal(t, size, sm.relayTxBytes.Load())

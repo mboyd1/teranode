@@ -127,11 +127,12 @@ const (
 	// queued or retrying orphan to relayTxBytes.
 	orphanEvictionQueueSize = 256
 
-	// orphanEvictionStopTimeout bounds how long Stop waits for a retry in
-	// progress. A local validator detaches its store writes from the caller's
-	// context, so a retry can outlive its cancellation; Stop then logs and
-	// moves on rather than hanging shutdown on it.
-	orphanEvictionStopTimeout = 30 * time.Second
+	// orphanEvictionStopWarnInterval is how often Stop logs while it waits for
+	// a retry in progress. A local validator detaches its store writes from the
+	// caller's context, so a retry can outlive its cancellation. Stop still
+	// waits for it, because the daemon closes the stores and batchers it uses
+	// once Stop returns, but says so rather than hanging silently.
+	orphanEvictionStopWarnInterval = 30 * time.Second
 
 	// orphanEvictionRetryTimeout bounds one last validation attempt, so a
 	// validator that stops answering cannot park the worker for good. It matches
@@ -244,8 +245,10 @@ type evictedOrphan struct {
 	txHash chainhash.Hash
 	tx     *bt.Tx
 
-	// size is the serialized size evictOrphan charged to relayTxBytes. Every
-	// path that takes the orphan off the queue gives it back.
+	// size is what evictOrphan charged to relayTxBytes: the extended size,
+	// since a local validation that stopped on a missing parent leaves the
+	// inputs it resolved carrying their previous scripts. Every path that
+	// takes the orphan off the queue gives it back.
 	size int64
 }
 
@@ -752,9 +755,9 @@ type SyncManager struct {
 	evictionsClosed bool
 
 	// orphanRetryTimeout bounds one last validation attempt, and
-	// orphanRetryStopTimeout how long Stop waits for one in progress.
-	orphanRetryTimeout     time.Duration
-	orphanRetryStopTimeout time.Duration
+	// orphanRetryStopWarn is how often Stop logs while it waits for one.
+	orphanRetryTimeout  time.Duration
+	orphanRetryStopWarn time.Duration
 
 	// stopOrphanRetries cancels orphanEvictionWorker, which closes
 	// orphanRetriesDone on exit. Both are nil until it has been started.
@@ -4114,7 +4117,7 @@ func (sm *SyncManager) evictOrphan(txHash chainhash.Hash, orphan *orphanTxAndPar
 		return true
 	}
 
-	size := int64(orphan.tx.Size())
+	size := int64(min(orphan.tx.ExtendedSize(), math.MaxInt64))
 
 	if held := sm.relayTxBytes.Add(size); held-size > 0 && held > sm.relayTxBytesBudget {
 		sm.relayTxBytes.Add(-size)
@@ -4156,33 +4159,38 @@ func (sm *SyncManager) startOrphanEvictionWorker(ctx context.Context) {
 }
 
 // stopOrphanEvictionWorker closes the queue, cancels any retry in progress and
-// waits for the worker to exit. The wait is bounded by orphanRetryStopTimeout:
-// a retry on a local validator can ignore cancellation, and shutdown must not
-// hang on it. If the wait times out, the orphans still queued are abandoned
-// here instead of by the worker.
+// waits for the worker to exit, so no validation outlives the manager and runs
+// against stores and batchers the daemon has closed. A retry on a local
+// validator can ignore cancellation, so the wait logs every
+// orphanRetryStopWarn until it ends. The orphans still queued are abandoned at
+// once, without waiting for the retry in progress.
 func (sm *SyncManager) stopOrphanEvictionWorker() {
 	sm.closeOrphanEvictions()
+	sm.abandonQueuedOrphans()
 
 	if sm.stopOrphanRetries == nil {
-		sm.abandonQueuedOrphans()
 		return
 	}
 
 	sm.stopOrphanRetries()
 
-	timeout := sm.orphanRetryStopTimeout
-	if timeout <= 0 {
-		timeout = orphanEvictionStopTimeout
+	interval := sm.orphanRetryStopWarn
+	if interval <= 0 {
+		interval = orphanEvictionStopWarnInterval
 	}
 
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
-	select {
-	case <-sm.orphanRetriesDone:
-	case <-timer.C:
-		sm.logger.Warnf("[SyncManager] evicted orphan retry still running after %s, stopping without it", timeout)
-		sm.abandonQueuedOrphans()
+	started := time.Now()
+
+	for {
+		select {
+		case <-sm.orphanRetriesDone:
+			return
+		case <-ticker.C:
+			sm.logger.Warnf("[SyncManager] still waiting for an evicted orphan's retry to finish after %s; it ignores cancellation", time.Since(started).Round(time.Second))
+		}
 	}
 }
 
@@ -4252,6 +4260,14 @@ func (sm *SyncManager) retryEvictedOrphan(ctx context.Context, txHash chainhash.
 	// reads the FSM state over gRPC, which is why it runs here and not in
 	// evictOrphan under the pool's lock.
 	if sm.orphanEvictionGate.Refuses(ctx, &txHash) {
+		return
+	}
+
+	// The gate lets a transaction through when its state read fails, which a
+	// cancellation causes too. A batched validation is queued before it waits,
+	// so check here rather than hand a cancelled retry to the validator.
+	if ctx.Err() != nil {
+		prometheusLegacyNetsyncOrphansAbandoned.Inc()
 		return
 	}
 
@@ -5329,7 +5345,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// orphanEvictionWorker.
 	sm.evictedOrphans = make(chan evictedOrphan, orphanEvictionQueueSize)
 	sm.orphanRetryTimeout = orphanEvictionRetryTimeout
-	sm.orphanRetryStopTimeout = orphanEvictionStopTimeout
+	sm.orphanRetryStopWarn = orphanEvictionStopWarnInterval
 	sm.orphanTxs.WithEvictionFunction(sm.evictOrphan)
 
 	sm.startOrphanEvictionWorker(ctx)
