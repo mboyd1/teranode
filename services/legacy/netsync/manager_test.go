@@ -1087,6 +1087,32 @@ func TestHandleTxMsg_RefusedWhileSyncing(t *testing.T) {
 	}
 }
 
+// TestHandleTxMsg_StartsNoValidationOnceStopping pins that a relayed tx that
+// reaches the validate step after Stop began is dropped, not validated: the
+// store may already be closing.
+func TestHandleTxMsg_StartsNoValidationOnceStopping(t *testing.T) {
+	initPrometheusMetrics()
+
+	btTx := transactions.CreateTestTransactionChainWithCount(t, 3)[1]
+	sm, p, store := gatedSyncManager(t, "netsync_tx_stopping", blockchain2.FSMStateRUNNING, btTx)
+	atomic.StoreInt32(&sm.shutdown, 1)
+
+	msg := wire.NewMsgTx(1)
+	require.NoError(t, msg.Deserialize(bytes.NewReader(btTx.Bytes())))
+	sm.requestedTxns.Set(*btTx.TxIDChainHash(), struct{}{})
+
+	sm.handleTxMsg(&txMsg{tx: bsvutil.NewTx(msg), peer: p})
+
+	_, getErr := store.Get(t.Context(), btTx.TxIDChainHash())
+	require.ErrorIs(t, getErr, errors.ErrTxNotFound, "no validation may start once Stop has begun")
+
+	_, rejected := sm.rejectedTxns.Get(*btTx.TxIDChainHash())
+	require.False(t, rejected, "a tx dropped on shutdown is not invalid")
+
+	_, requested := sm.requestedTxns.Get(*btTx.TxIDChainHash())
+	require.False(t, requested)
+}
+
 // TestEvictOrphan_RefusedWhileSyncing covers the other legacy write: an orphan
 // parked while RUNNING gets one last validation when the pool evicts it, which
 // can happen after the node has fallen back into a sync.

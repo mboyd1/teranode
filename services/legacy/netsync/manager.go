@@ -2120,6 +2120,14 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 		return
 	}
 
+	// The relay worker checked quit before calling in, but the gate and the
+	// decode above can take a while. Start no validation once Stop has begun.
+	if ctx.Err() != nil || atomic.LoadInt32(&sm.shutdown) != 0 {
+		sm.requestedTxns.Delete(*txHash)
+
+		return
+	}
+
 	var txMeta *meta.Data
 
 	timeStart := time.Now()
