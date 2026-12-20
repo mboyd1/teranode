@@ -32,6 +32,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -493,6 +494,65 @@ func TestRelayTxWorker_HandsBackTheBytesAfterHandlingATx(t *testing.T) {
 	}
 
 	require.Zero(t, sm.relayTxBytes.Load(), "the worker kept the transaction's bytes charged after handling it")
+}
+
+// Stop must not return while a relay worker is still validating: the daemon
+// closes the stores and batchers that validation uses once it does.
+func TestRelayTxWorker_StopWaitsForAValidationInProgress(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	sm, p := newUnlockSyncManager(t, &validator.MockValidator{ValidateFunc: func(context.Context, *bt.Tx) (*meta.Data, error) {
+		close(entered)
+		<-release // deaf to cancellation, like a detached local store write
+
+		return &meta.Data{}, nil
+	}})
+	sm.peerNotifier = &recordingNotifier{MockPeerNotifier: &MockPeerNotifier{}}
+
+	running := blockchain2.FSMStateRUNNING
+	client := &blockchain2.Mock{}
+	client.On("GetFSMCurrentState", mock.Anything).Return(&running, nil)
+
+	sm.blockchainClient = client
+	sm.relayTxQueue = make(chan *txMsg, 1)
+	sm.relayTxBytesBudget = testRelayBudget
+	sm.relayTxWorkers = 1
+	sm.msgChan = make(chan interface{})
+	sm.quit = make(chan struct{})
+	sm.handlerDone = make(chan struct{})
+
+	go sm.blockHandler()
+
+	btTx := transactions.CreateTestTransactionChainWithCount(t, 3)[1]
+	msg := wire.NewMsgTx(1)
+	require.NoError(t, msg.Deserialize(bytes.NewReader(btTx.Bytes())))
+	sm.relayTxQueue <- &txMsg{tx: bsvutil.NewTx(msg), peer: p}
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no relay worker started validating the transaction")
+	}
+
+	close(sm.quit)
+
+	select {
+	case <-sm.handlerDone:
+		t.Fatal("handlerDone closed while a relay worker was still validating")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-sm.handlerDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handlerDone never closed once the validation finished")
+	}
 }
 
 // TestRelayTxWorkerCount pins that the pool is at least twice the largest

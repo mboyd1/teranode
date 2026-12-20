@@ -795,6 +795,11 @@ type SyncManager struct {
 	// Stop's own.
 	handlerLoops sync.WaitGroup
 
+	// relayWorkers counts the relayTxWorker goroutines blockHandler starts. It
+	// waits for them before closing handlerDone, so Stop cannot return while one
+	// is still validating against the daemon's stores.
+	relayWorkers sync.WaitGroup
+
 	// TERANODE services
 	blockchainClient  teranodeblockchain.ClientI
 	validationClient  validator.Interface
@@ -3971,7 +3976,12 @@ func (sm *SyncManager) blockHandler() {
 
 	// The relayed-transaction workers stop on quit, as this handler does.
 	for i := 0; i < sm.relayTxWorkers; i++ {
-		go sm.relayTxWorker()
+		sm.relayWorkers.Add(1)
+
+		go func() {
+			defer sm.relayWorkers.Done()
+			sm.relayTxWorker()
+		}()
 	}
 
 	// So do the announcement lookup workers; see inv_queue.go.
@@ -4096,6 +4106,9 @@ out:
 	// Both loops return on quit. Waiting for them here, not in Stop, is what makes every
 	// waiter on handlerDone (Stop, and the tests that run the handler) see them finished.
 	sm.handlerLoops.Wait()
+
+	// A relay worker returns on quit once its current transaction is done.
+	sm.relayWorkers.Wait()
 
 	// Nothing will take another relayed transaction off the queue or release
 	// what a peer holds for its registration, so drop them all now.
