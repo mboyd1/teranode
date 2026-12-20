@@ -729,6 +729,57 @@ func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 	}
 }
 
+// The walk of an accepted retry's parked children has a deadline of its own:
+// a child validator that stops answering must not hold the one eviction worker
+// for good, so no further descendant is validated once it ends.
+func TestOrphanEviction_ChildWalkHasItsOwnDeadline(t *testing.T) {
+	tracing.SetupMockTracer()
+
+	txs := transactions.CreateTestTransactionChainWithCount(t, 5)
+	parent, child, grandchild := txs[1], txs[2], txs[3]
+
+	var validated sync.Map
+
+	sm := newOrphanEvictionManager(t, func(_ context.Context, tx *bt.Tx) (*meta.Data, error) {
+		validated.Store(tx.TxID(), true)
+
+		if tx.TxID() == child.TxID() {
+			// MockValidator hands on no context, so outlast the walk's deadline.
+			time.Sleep(100 * time.Millisecond)
+		}
+
+		return &meta.Data{}, nil
+	})
+	sm.orphanRetryTimeout = 50 * time.Millisecond
+
+	notifier := &recordingNotifier{MockPeerNotifier: &MockPeerNotifier{}}
+	sm.peerNotifier = notifier
+
+	require.True(t, sm.evictOrphan(*parent.TxIDChainHash(), &orphanTxAndParents{tx: parent}))
+
+	sm.orphanTxs.Stop()
+	sm.orphanTxs = expiringmap.New[chainhash.Hash, *orphanTxAndParents](time.Hour)
+	t.Cleanup(sm.orphanTxs.Stop)
+
+	for _, link := range []struct{ tx, parent *bt.Tx }{{child, parent}, {grandchild, child}} {
+		parents := txmap.NewSyncedMap[chainhash.Hash, struct{}]()
+		parents.Set(*link.parent.TxIDChainHash(), struct{}{})
+		sm.orphanTxs.Set(*link.tx.TxIDChainHash(), &orphanTxAndParents{tx: link.tx, parents: parents, addedAt: time.Now()})
+	}
+
+	sm.startOrphanEvictionWorker(t.Context())
+	t.Cleanup(sm.stopOrphanEvictionWorker)
+
+	require.Eventually(t, func() bool { return len(notifier.announced()) == 2 }, 10*time.Second, time.Millisecond)
+	require.ElementsMatch(t, []chainhash.Hash{*parent.TxIDChainHash(), *child.TxIDChainHash()}, notifier.announced())
+
+	_, grandchildValidated := validated.Load(grandchild.TxID())
+	require.False(t, grandchildValidated, "no validation starts once the walk's deadline has ended")
+
+	_, parked := sm.orphanTxs.Get(*grandchild.TxIDChainHash())
+	require.True(t, parked, "the grandchild stays parked for its own eviction")
+}
+
 // stallingMetaStore is a UTXO store whose metadata read blocks until its
 // context ends, as a degraded store's would.
 type stallingMetaStore struct {
