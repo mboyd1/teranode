@@ -686,7 +686,7 @@ func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 			if tt.metaStalls {
 				// The retry's own deadline is a minute, past require.Eventually below.
 				sm.utxoStore = &stallingMetaStore{Store: store}
-				sm.orphanRetryMetaTimeout = 50 * time.Millisecond
+				sm.unlockMetaTimeout = 50 * time.Millisecond
 			}
 
 			if tt.atDeadline {
@@ -729,55 +729,92 @@ func TestOrphanEviction_AcceptedRetryWakesItsParkedChildren(t *testing.T) {
 	}
 }
 
-// The walk of an accepted retry's parked children has a deadline of its own:
-// a child validator that stops answering must not hold the one eviction worker
-// for good, so no further descendant is validated once it ends.
+// The walk of an accepted retry's parked children has a deadline of its own,
+// so a child validator that stops answering cannot hold the one eviction
+// worker for good; a child's stalled fee read is bounded well inside it.
 func TestOrphanEviction_ChildWalkHasItsOwnDeadline(t *testing.T) {
 	tracing.SetupMockTracer()
 
-	txs := transactions.CreateTestTransactionChainWithCount(t, 5)
-	parent, child, grandchild := txs[1], txs[2], txs[3]
-
-	var validated sync.Map
-
-	sm := newOrphanEvictionManager(t, func(_ context.Context, tx *bt.Tx) (*meta.Data, error) {
-		validated.Store(tx.TxID(), true)
-
-		if tx.TxID() == child.TxID() {
-			// MockValidator hands on no context, so outlast the walk's deadline.
-			time.Sleep(100 * time.Millisecond)
-		}
-
-		return &meta.Data{}, nil
-	})
-	sm.orphanRetryTimeout = 50 * time.Millisecond
-
-	notifier := &recordingNotifier{MockPeerNotifier: &MockPeerNotifier{}}
-	sm.peerNotifier = notifier
-
-	require.True(t, sm.evictOrphan(*parent.TxIDChainHash(), &orphanTxAndParents{tx: parent}))
-
-	sm.orphanTxs.Stop()
-	sm.orphanTxs = expiringmap.New[chainhash.Hash, *orphanTxAndParents](time.Hour)
-	t.Cleanup(sm.orphanTxs.Stop)
-
-	for _, link := range []struct{ tx, parent *bt.Tx }{{child, parent}, {grandchild, child}} {
-		parents := txmap.NewSyncedMap[chainhash.Hash, struct{}]()
-		parents.Set(*link.parent.TxIDChainHash(), struct{}{})
-		sm.orphanTxs.Set(*link.tx.TxIDChainHash(), &orphanTxAndParents{tx: link.tx, parents: parents, addedAt: time.Now()})
+	tests := []struct {
+		name            string
+		childSlow       bool // the child's validation outlasts the walk's deadline
+		childMetaStalls bool // the child is accepted with its unlock pending and its fee read stalls
+		wantAnnounced   int
+	}{
+		{name: "a child validation outlasts the walk", childSlow: true, wantAnnounced: 2},
+		{name: "a child's fee read stalls", childMetaStalls: true, wantAnnounced: 3},
 	}
 
-	sm.startOrphanEvictionWorker(t.Context())
-	t.Cleanup(sm.stopOrphanEvictionWorker)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			txs := transactions.CreateTestTransactionChainWithCount(t, 5)
+			parent, child, grandchild := txs[1], txs[2], txs[3]
 
-	require.Eventually(t, func() bool { return len(notifier.announced()) == 2 }, 10*time.Second, time.Millisecond)
-	require.ElementsMatch(t, []chainhash.Hash{*parent.TxIDChainHash(), *child.TxIDChainHash()}, notifier.announced())
+			var validated sync.Map
 
-	_, grandchildValidated := validated.Load(grandchild.TxID())
-	require.False(t, grandchildValidated, "no validation starts once the walk's deadline has ended")
+			sm := newOrphanEvictionManager(t, func(_ context.Context, tx *bt.Tx) (*meta.Data, error) {
+				validated.Store(tx.TxID(), true)
 
-	_, parked := sm.orphanTxs.Get(*grandchild.TxIDChainHash())
-	require.True(t, parked, "the grandchild stays parked for its own eviction")
+				if tx.TxID() != child.TxID() {
+					return &meta.Data{}, nil
+				}
+
+				if tt.childSlow {
+					// MockValidator hands on no context, so outlast the walk's deadline.
+					time.Sleep(100 * time.Millisecond)
+				}
+
+				if tt.childMetaStalls {
+					return nil, unlockFailedErr()
+				}
+
+				return &meta.Data{}, nil
+			})
+
+			if tt.childSlow {
+				sm.orphanRetryTimeout = 50 * time.Millisecond
+			}
+
+			if tt.childMetaStalls {
+				// The walk's deadline is a minute, past require.Eventually below.
+				sm.utxoStore = &stallingMetaStore{Store: sm.utxoStore}
+				sm.unlockMetaTimeout = 50 * time.Millisecond
+			}
+
+			notifier := &recordingNotifier{MockPeerNotifier: &MockPeerNotifier{}}
+			sm.peerNotifier = notifier
+
+			require.True(t, sm.evictOrphan(*parent.TxIDChainHash(), &orphanTxAndParents{tx: parent}))
+
+			sm.orphanTxs.Stop()
+			sm.orphanTxs = expiringmap.New[chainhash.Hash, *orphanTxAndParents](time.Hour)
+			t.Cleanup(sm.orphanTxs.Stop)
+
+			for _, link := range []struct{ tx, parent *bt.Tx }{{child, parent}, {grandchild, child}} {
+				parents := txmap.NewSyncedMap[chainhash.Hash, struct{}]()
+				parents.Set(*link.parent.TxIDChainHash(), struct{}{})
+				sm.orphanTxs.Set(*link.tx.TxIDChainHash(), &orphanTxAndParents{tx: link.tx, parents: parents, addedAt: time.Now()})
+			}
+
+			sm.startOrphanEvictionWorker(t.Context())
+			t.Cleanup(sm.stopOrphanEvictionWorker)
+
+			require.Eventually(t, func() bool { return len(notifier.announced()) == tt.wantAnnounced }, 10*time.Second, time.Millisecond)
+
+			_, grandchildValidated := validated.Load(grandchild.TxID())
+			_, parked := sm.orphanTxs.Get(*grandchild.TxIDChainHash())
+
+			if tt.childSlow {
+				require.False(t, grandchildValidated, "no validation starts once the walk's deadline has ended")
+				require.True(t, parked, "the grandchild stays parked for its own eviction")
+
+				return
+			}
+
+			require.True(t, grandchildValidated, "a stalled fee read must not spend the walk")
+			require.False(t, parked)
+		})
+	}
 }
 
 // stallingMetaStore is a UTXO store whose metadata read blocks until its
